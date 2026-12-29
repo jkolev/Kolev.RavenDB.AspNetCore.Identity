@@ -1,0 +1,785 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Logging;
+using Raven.Client.Documents;
+using Raven.Client.Documents.Operations.CompareExchange;
+using Raven.Client.Documents.Session;
+using Raven.Client.Exceptions;
+using Kolev.RavenDB.AspNetCore.Identity.Infrastructure;
+using Kolev.RavenDB.AspNetCore.Identity.Models;
+using Kolev.RavenDB.AspNetCore.Identity.ValueObjects;
+
+namespace Kolev.RavenDB.AspNetCore.Identity.Stores;
+
+public class RavenUserStore<TUser> :
+    IUserStore<TUser>,
+    IUserPasswordStore<TUser>,
+    IUserLockoutStore<TUser>,
+    IUserEmailStore<TUser>,
+    IUserLoginStore<TUser>,
+    IUserPhoneNumberStore<TUser>,
+    IUserRoleStore<TUser>,
+    IUserSecurityStampStore<TUser>,
+    IUserClaimStore<TUser>
+    where TUser : RavenIdentityUser, new()
+{
+    private bool _disposed;
+    private readonly IAsyncDocumentSession _session;
+    private readonly ILogger _logger;
+
+    public RavenUserStore(IAsyncDocumentSession session, ILogger<RavenUserStore<TUser>> logger,
+        IdentityErrorDescriber? describer = null)
+    {
+        _session = session;
+        _logger = logger;
+        ErrorDescriber = describer ?? new IdentityErrorDescriber();
+    }
+
+    /// <summary>
+    /// Describes errors returned in <see cref="IdentityResult"/>s.
+    /// </summary>
+    public IdentityErrorDescriber ErrorDescriber { get; set; }
+
+    public void Dispose()
+    {
+        _disposed = true;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Null until the user is stored. Must not throw: UserValidator compares IDs of new users.</remarks>
+    public virtual Task<string> GetUserIdAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.Id!);
+    }
+
+    public virtual Task<string?> GetUserNameAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult(user.UserName);
+
+    public virtual Task SetUserNameAsync(TUser user, string? userName, CancellationToken cancellationToken)
+    {
+        user.UserName = userName;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<string?> GetNormalizedUserNameAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult(user.UserName);
+
+    public virtual Task SetNormalizedUserNameAsync(TUser user, string? normalizedName,
+        CancellationToken cancellationToken)
+    {
+        user.UserName = normalizedName?.ToLowerInvariant() ?? string.Empty;
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Saves the user and its email, user name and login reservations in one cluster-wide transaction.</remarks>
+    public virtual async Task<IdentityResult> CreateAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(user.Email))
+        {
+            throw new ArgumentException("The user's email address can't be null or empty.", nameof(user));
+        }
+
+        var previousUserName = user.UserName;
+        var previousConcurrencyStamp = user.ConcurrencyStamp;
+
+        var email = new NormalizedEmail(user.Email);
+        user.UserName = string.IsNullOrWhiteSpace(user.UserName) ? user.Email : user.UserName.ToLowerInvariant();
+        user.ConcurrencyStamp = Guid.NewGuid().ToString();
+
+        var emailKey = Conventions.CompareExchangeKeyFor(email.Value);
+        var userNameKey = Conventions.UserNameCompareExchangeKeyFor(user.UserName);
+
+        using var writeSession = OpenClusterWideSession();
+        await writeSession.StoreAsync(user, cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(user.Id))
+        {
+            throw new InvalidOperationException("User ID was not assigned by RavenDB on store.");
+        }
+
+        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
+        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
+
+        var loginKeys = LoginKeysFor(user);
+        foreach (var loginKey in loginKeys)
+        {
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(loginKey, user.Id);
+        }
+
+        try
+        {
+            await writeSession.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception e)
+        {
+            // The transaction is atomic, so nothing was saved; undo the in-memory changes.
+            var attemptedUserName = user.UserName;
+            user.Id = null;
+            user.UserName = previousUserName;
+            user.ConcurrencyStamp = previousConcurrencyStamp;
+
+            if (!IsConcurrencyConflict(e))
+            {
+                throw;
+            }
+
+            _logger.LogInformation(e, "Email {Email} or user name {UserName} is already reserved", email.Value,
+                attemptedUserName);
+            return await DescribeReservationConflictAsync(null, cancellationToken,
+                new[]
+                    {
+                        (emailKey, ErrorDescriber.DuplicateEmail(email.Value)),
+                        (userNameKey, ErrorDescriber.DuplicateUserName(attemptedUserName))
+                    }
+                    .Concat(loginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())))
+                    .ToArray());
+        }
+
+        return IdentityResult.Success;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Returns ConcurrencyFailure if the user was changed since it was loaded.</remarks>
+    public virtual async Task<IdentityResult> UpdateAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(user.Email))
+        {
+            throw new ArgumentException("The user's email address can't be null or empty.", nameof(user));
+        }
+
+        if (string.IsNullOrWhiteSpace(user.UserName))
+        {
+            throw new ArgumentException("The user name can't be null or empty.", nameof(user));
+        }
+
+        if (string.IsNullOrWhiteSpace(user.Id))
+        {
+            throw new ArgumentException("The user can't have a null ID.", nameof(user));
+        }
+
+        using var writeSession = OpenClusterWideSession();
+
+        var stored = await writeSession.LoadAsync<TUser>(user.Id, cancellationToken);
+        if (stored == null || !string.Equals(stored.ConcurrencyStamp, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
+        var previousConcurrencyStamp = user.ConcurrencyStamp;
+        var previousUserName = user.UserName;
+
+        var oldEmail = string.IsNullOrWhiteSpace(stored.Email) ? (NormalizedEmail?)null : new NormalizedEmail(stored.Email);
+        var newEmail = new NormalizedEmail(user.Email);
+        var emailChanged = oldEmail != newEmail;
+
+        if (emailChanged && oldEmail is { } previousEmail &&
+            string.Equals(user.UserName, previousEmail.Value, StringComparison.OrdinalIgnoreCase))
+        {
+            // The user name follows the email.
+            user.UserName = user.Email;
+        }
+
+        var oldUserName = stored.UserName;
+        var userNameChanged = !string.Equals(oldUserName, user.UserName, StringComparison.OrdinalIgnoreCase);
+
+        // Save the caller's instance instead.
+        writeSession.Advanced.Evict(stored);
+
+        var emailKey = Conventions.CompareExchangeKeyFor(newEmail.Value);
+        var userNameKey = Conventions.UserNameCompareExchangeKeyFor(user.UserName);
+
+        if (emailChanged)
+        {
+            var emailReservation = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
+            if (emailReservation == null)
+            {
+                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
+            }
+            else if (emailReservation.Value != user.Id)
+            {
+                user.UserName = previousUserName;
+                return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail.Value));
+            }
+
+            if (oldEmail is { } old)
+            {
+                await DeleteOwnedReservationAsync(writeSession, Conventions.CompareExchangeKeyFor(old.Value), user.Id,
+                    cancellationToken);
+            }
+        }
+
+        // Always ensure the reservation exists; this backfills legacy users.
+        var userNameReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(userNameKey, cancellationToken);
+        if (userNameReservation == null)
+        {
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
+        }
+        else if (userNameReservation.Value != user.Id)
+        {
+            if (userNameChanged)
+            {
+                var error = ErrorDescriber.DuplicateUserName(user.UserName);
+                user.UserName = previousUserName;
+                return IdentityResult.Failed(error);
+            }
+
+            // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
+            _logger.LogWarning(
+                "User {UserId} shares user name reservation {CompareExchangeKey} with {OwnerId}; this duplicate predates user name reservations",
+                user.Id, userNameKey, userNameReservation.Value);
+        }
+
+        if (userNameChanged && !string.IsNullOrWhiteSpace(oldUserName))
+        {
+            await DeleteOwnedReservationAsync(writeSession, Conventions.UserNameCompareExchangeKeyFor(oldUserName),
+                user.Id, cancellationToken);
+        }
+
+        // Reserve current logins (backfilling legacy ones) and release removed ones.
+        var storedLoginKeys = LoginKeysFor(stored);
+        var currentLoginKeys = LoginKeysFor(user);
+        var addedLoginKeys = currentLoginKeys.Except(storedLoginKeys).ToArray();
+
+        if (currentLoginKeys.Length > 0)
+        {
+            var loginReservations = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValuesAsync<string>(currentLoginKeys, cancellationToken);
+
+            foreach (var loginKey in currentLoginKeys)
+            {
+                loginReservations.TryGetValue(loginKey, out var loginReservation);
+                if (loginReservation == null)
+                {
+                    writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(loginKey, user.Id);
+                }
+                else if (loginReservation.Value != user.Id)
+                {
+                    if (addedLoginKeys.Contains(loginKey))
+                    {
+                        user.UserName = previousUserName;
+                        return IdentityResult.Failed(ErrorDescriber.LoginAlreadyAssociated());
+                    }
+
+                    // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
+                    _logger.LogWarning(
+                        "User {UserId} shares login reservation {CompareExchangeKey} with {OwnerId}; this duplicate predates login reservations",
+                        user.Id, loginKey, loginReservation.Value);
+                }
+            }
+        }
+
+        foreach (var removedLoginKey in storedLoginKeys.Except(currentLoginKeys))
+        {
+            await DeleteOwnedReservationAsync(writeSession, removedLoginKey, user.Id, cancellationToken);
+        }
+
+        user.ConcurrencyStamp = Guid.NewGuid().ToString();
+        await writeSession.StoreAsync(user, user.Id, cancellationToken);
+
+        try
+        {
+            await writeSession.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception e)
+        {
+            // The transaction is atomic, so nothing was saved; undo the in-memory changes.
+            var attemptedUserName = user.UserName;
+            user.ConcurrencyStamp = previousConcurrencyStamp;
+            user.UserName = previousUserName;
+
+            if (!IsConcurrencyConflict(e))
+            {
+                throw;
+            }
+
+            _logger.LogInformation(e, "Concurrency conflict updating user {UserId}", user.Id);
+
+            var candidates = new List<(string, IdentityError)>();
+            if (emailChanged)
+            {
+                candidates.Add((emailKey, ErrorDescriber.DuplicateEmail(newEmail.Value)));
+            }
+
+            if (userNameChanged)
+            {
+                candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(attemptedUserName)));
+            }
+
+            candidates.AddRange(addedLoginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
+
+            return await DescribeReservationConflictAsync(user.Id, cancellationToken, candidates.ToArray());
+        }
+
+        return IdentityResult.Success;
+    }
+
+    public virtual async Task<IdentityResult> DeleteAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(user.Id))
+        {
+            throw new ArgumentException("The user can't have a null ID.", nameof(user));
+        }
+
+        using var writeSession = OpenClusterWideSession();
+
+        var stored = await writeSession.LoadAsync<TUser>(user.Id, cancellationToken);
+        if (stored == null || !string.Equals(stored.ConcurrencyStamp, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
+        writeSession.Delete(stored);
+
+        // Use stored values; the caller's copy may have unsaved changes.
+        if (!string.IsNullOrWhiteSpace(stored.Email))
+        {
+            await DeleteOwnedReservationAsync(writeSession,
+                Conventions.CompareExchangeKeyFor(new NormalizedEmail(stored.Email).Value), user.Id, cancellationToken);
+        }
+
+        if (!string.IsNullOrWhiteSpace(stored.UserName))
+        {
+            await DeleteOwnedReservationAsync(writeSession, Conventions.UserNameCompareExchangeKeyFor(stored.UserName),
+                user.Id, cancellationToken);
+        }
+
+        foreach (var loginKey in LoginKeysFor(stored))
+        {
+            await DeleteOwnedReservationAsync(writeSession, loginKey, user.Id, cancellationToken);
+        }
+
+        try
+        {
+            await writeSession.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception e) when (IsConcurrencyConflict(e))
+        {
+            _logger.LogInformation(e, "Concurrency conflict deleting user {UserId}", user.Id);
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
+        // Otherwise the request session could write the deleted user back.
+        if (_session.Advanced.IsLoaded(user.Id))
+        {
+            _session.Advanced.Evict(user);
+        }
+
+        return IdentityResult.Success;
+    }
+
+    public virtual async Task<TUser?> FindByIdAsync(string userId, CancellationToken cancellationToken) =>
+        await _session.LoadAsync<TUser>(userId, cancellationToken);
+
+    public virtual async Task<TUser?> FindByNameAsync(string normalizedUserName, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(normalizedUserName))
+        {
+            return null;
+        }
+
+        var reservation = await _session.Advanced.DocumentStore.Operations
+            .ForDatabase(DatabaseName)
+            .SendAsync(new GetCompareExchangeValueOperation<string>(
+                Conventions.UserNameCompareExchangeKeyFor(normalizedUserName)), token: cancellationToken);
+
+        if (reservation != null && !string.IsNullOrEmpty(reservation.Value))
+        {
+            return await _session.LoadAsync<TUser>(reservation.Value, cancellationToken);
+        }
+
+        // Legacy users without a reservation; it's created on their next update.
+        var userName = normalizedUserName.ToLowerInvariant();
+        return await _session.Query<TUser>()
+            .Where(u => u.UserName == userName)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    public virtual Task SetPasswordHashAsync(TUser user, string? passwordHash, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+
+        user.PasswordHash = passwordHash;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<string?> GetPasswordHashAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.PasswordHash);
+    }
+
+    public virtual Task<bool> HasPasswordAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.PasswordHash != null);
+    }
+
+    public virtual Task<DateTimeOffset?> GetLockoutEndDateAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.LockoutEnd);
+    }
+
+    public virtual Task SetLockoutEndDateAsync(TUser user, DateTimeOffset? lockoutEnd,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.LockoutEnd = lockoutEnd;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<int> IncrementAccessFailedCountAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.AccessFailedCount++;
+        return Task.FromResult(user.AccessFailedCount);
+    }
+
+    public virtual Task ResetAccessFailedCountAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.AccessFailedCount = 0;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<int> GetAccessFailedCountAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.AccessFailedCount);
+    }
+
+    public virtual Task<bool> GetLockoutEnabledAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.LockoutEnabled);
+    }
+
+    public Task SetLockoutEnabledAsync(TUser user, bool enabled, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.LockoutEnabled = enabled;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task SetEmailAsync(TUser user, string? email, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        user.Email = email ?? throw new ArgumentNullException(nameof(email));
+        return Task.CompletedTask;
+    }
+
+    public Task<string?> GetEmailAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult<string?>(user.Email);
+
+    public Task<bool> GetEmailConfirmedAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult(user.EmailConfirmed);
+
+    public Task SetEmailConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    {
+        user.EmailConfirmed = confirmed;
+        return Task.CompletedTask;
+    }
+
+    public virtual async Task<TUser?> FindByEmailAsync(string normalizedEmail, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(normalizedEmail))
+        {
+            return null;
+        }
+
+        // Read the reservation rather than an index, which may be stale.
+        var key = Conventions.CompareExchangeKeyFor(new NormalizedEmail(normalizedEmail).Value);
+        var readResult = await _session.Advanced.DocumentStore.Operations
+            .ForDatabase(DatabaseName)
+            .SendAsync(new GetCompareExchangeValueOperation<string>(key), token: cancellationToken);
+
+        // An empty value is a placeholder left by the old 3-step create.
+        if (readResult == null || string.IsNullOrEmpty(readResult.Value))
+        {
+            return null;
+        }
+
+        return await _session.LoadAsync<TUser>(readResult.Value, cancellationToken);
+    }
+
+    public virtual Task<string?> GetNormalizedEmailAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult<string?>(user.Email);
+
+    public virtual Task SetNormalizedEmailAsync(TUser user, string? normalizedEmail,
+        CancellationToken cancellationToken)
+    {
+        user.Email = normalizedEmail ?? string.Empty;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task AddLoginAsync(TUser user, UserLoginInfo login, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(login);
+
+        user.Logins.Add(login);
+        return Task.CompletedTask;
+    }
+
+    public virtual Task RemoveLoginAsync(TUser user, string loginProvider, string providerKey,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.Logins.RemoveAll(l => l.LoginProvider == loginProvider && l.ProviderKey == providerKey);
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<IList<UserLoginInfo>> GetLoginsAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult<IList<UserLoginInfo>>(user.Logins);
+    }
+
+    public virtual async Task<TUser?> FindByLoginAsync(string loginProvider, string providerKey,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+
+        if (string.IsNullOrEmpty(loginProvider) || string.IsNullOrEmpty(providerKey))
+        {
+            return null;
+        }
+
+        var reservation = await _session.Advanced.DocumentStore.Operations
+            .ForDatabase(DatabaseName)
+            .SendAsync(new GetCompareExchangeValueOperation<string>(
+                Conventions.LoginCompareExchangeKeyFor(loginProvider, providerKey)), token: cancellationToken);
+
+        if (reservation != null && !string.IsNullOrEmpty(reservation.Value))
+        {
+            return await _session.LoadAsync<TUser>(reservation.Value, cancellationToken);
+        }
+
+        // Legacy logins without a reservation. Auto-indexes can't match two fields of one item and ignore case,
+        // so query by key and match exactly here.
+        var candidates = await _session.Query<TUser>()
+            .Where(u => u.Logins.Any(l => l.ProviderKey == providerKey))
+            .ToListAsync(cancellationToken);
+
+        return candidates.FirstOrDefault(u => u.Logins.Any(l =>
+            string.Equals(l.LoginProvider, loginProvider, StringComparison.Ordinal) &&
+            string.Equals(l.ProviderKey, providerKey, StringComparison.Ordinal)));
+    }
+
+    private static string[] LoginKeysFor(TUser user) =>
+        user.Logins
+            .Select(l => Conventions.LoginCompareExchangeKeyFor(l.LoginProvider, l.ProviderKey))
+            .Distinct()
+            .ToArray();
+
+    public Task AddToRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
+    {
+        // TODO: Implement role management once RavenRoleStore is implemented
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveFromRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
+    {
+        // TODO: Implement role management once RavenRoleStore is implemented
+        return Task.CompletedTask;
+    }
+
+    public Task<IList<string>> GetRolesAsync(TUser user, CancellationToken cancellationToken)
+    {
+        // TODO: Implement role management once RavenRoleStore is implemented
+        // For now, return empty list to allow authentication to work
+        return Task.FromResult<IList<string>>(Array.Empty<string>());
+    }
+
+    public Task<bool> IsInRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
+    {
+        // TODO: Implement role management once RavenRoleStore is implemented
+        // For now, return false to allow authentication to work
+        return Task.FromResult(false);
+    }
+
+    public Task<IList<TUser>> GetUsersInRoleAsync(string roleName, CancellationToken cancellationToken)
+    {
+        // TODO: Implement role management once RavenRoleStore is implemented
+        // For now, return empty list to allow queries to work
+        return Task.FromResult<IList<TUser>>(Array.Empty<TUser>());
+    }
+
+    public virtual Task SetSecurityStampAsync(TUser user, string stamp, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.SecurityStamp = stamp;
+        return Task.CompletedTask;
+    }
+
+    public Task<string?> GetSecurityStampAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.SecurityStamp);
+    }
+
+    public virtual Task<IList<Claim>> GetClaimsAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult<IList<Claim>>(user.Claims.Select(c => c.ToClaim()).ToList());
+    }
+
+    public virtual Task AddClaimsAsync(TUser user, IEnumerable<Claim> claims, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(claims);
+
+        user.Claims.AddRange(claims.Select(RavenIdentityUserClaim.FromClaim));
+        return Task.CompletedTask;
+    }
+
+    public virtual Task ReplaceClaimAsync(TUser user, Claim claim, Claim newClaim, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(claim);
+        ArgumentNullException.ThrowIfNull(newClaim);
+
+        foreach (var stored in user.Claims.Where(c => c.Matches(claim)))
+        {
+            stored.Type = newClaim.Type;
+            stored.Value = newClaim.Value;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public virtual Task RemoveClaimsAsync(TUser user, IEnumerable<Claim> claims, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(claims);
+
+        var toRemove = claims.ToList();
+        user.Claims.RemoveAll(c => toRemove.Any(c.Matches));
+        return Task.CompletedTask;
+    }
+
+    /// <remarks>Uses an index, so very recent changes may be missing.</remarks>
+    public virtual async Task<IList<TUser>> GetUsersForClaimAsync(Claim claim, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        ArgumentNullException.ThrowIfNull(claim);
+
+        // Auto-indexes can't match two fields of one item, so query by value and match exactly here.
+        var claimValue = claim.Value;
+        var candidates = await _session.Query<TUser>()
+            .Where(u => u.Claims.Any(c => c.Value == claimValue))
+            .ToListAsync(cancellationToken);
+
+        return candidates.Where(u => u.Claims.Any(c => c.Matches(claim))).ToList();
+    }
+
+    private void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(user);
+        token.ThrowIfCancellationRequested();
+    }
+
+    private void ThrowIfDisposedOrCancelled(CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        token.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>The request session's database; all store operations target it.</summary>
+    protected string DatabaseName =>
+        (_session as InMemoryDocumentSessionOperations)?.DatabaseName ?? _session.Advanced.DocumentStore.Database;
+
+    /// <summary>Opens a cluster-wide session for writes on the request session's database.</summary>
+    /// <remarks>
+    /// Atomic guards are off so apps can still save users through regular sessions; reservations and
+    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/> cover what they would protect.
+    /// </remarks>
+    protected virtual IAsyncDocumentSession OpenClusterWideSession() =>
+        _session.Advanced.DocumentStore.OpenAsyncSession(new SessionOptions
+        {
+            Database = DatabaseName,
+            TransactionMode = TransactionMode.ClusterWide,
+            DisableAtomicDocumentWritesInClusterWideTransaction = true
+        });
+
+    private static bool IsConcurrencyConflict(Exception e) =>
+        e is ConcurrencyException or ClusterTransactionConcurrencyException;
+
+    /// <summary>Queues deleting a reservation if it belongs to <paramref name="userId"/> or is an empty placeholder.</summary>
+    private async Task DeleteOwnedReservationAsync(IAsyncDocumentSession clusterSession, string key,
+        string userId, CancellationToken cancellationToken)
+    {
+        var reservation = await clusterSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(key, cancellationToken);
+
+        if (reservation == null)
+        {
+            // Expected for legacy users.
+            _logger.LogDebug("No reservation {CompareExchangeKey} found for user {UserId}", key, userId);
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(reservation.Value) && reservation.Value != userId)
+        {
+            _logger.LogWarning(
+                "Reservation {CompareExchangeKey} belongs to {OwnerId}, not {UserId}; leaving it in place",
+                key, reservation.Value, userId);
+            return;
+        }
+
+        clusterSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(reservation);
+    }
+
+    /// <summary>Maps a failed save to the error of the first candidate key owned by someone else.</summary>
+    private async Task<IdentityResult> DescribeReservationConflictAsync(string? userId,
+        CancellationToken cancellationToken, params (string Key, IdentityError Error)[] candidates)
+    {
+        var operations = _session.Advanced.DocumentStore.Operations.ForDatabase(DatabaseName);
+        foreach (var (key, error) in candidates)
+        {
+            var reservation = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
+                token: cancellationToken);
+            if (reservation != null && reservation.Value != userId)
+            {
+                return IdentityResult.Failed(error);
+            }
+        }
+
+        return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+    }
+
+    public Task SetPhoneNumberAsync(TUser user, string? phoneNumber, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        user.PhoneNumber = phoneNumber;
+        return Task.CompletedTask;
+    }
+
+    public Task<string?> GetPhoneNumberAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult(user.PhoneNumber);
+
+    public Task<bool> GetPhoneNumberConfirmedAsync(TUser user, CancellationToken cancellationToken) =>
+        Task.FromResult(user.PhoneNumberConfirmed);
+
+    public Task SetPhoneNumberConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        user.PhoneNumberConfirmed = confirmed;
+        return Task.CompletedTask;
+    }
+}

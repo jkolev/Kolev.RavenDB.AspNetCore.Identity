@@ -1,0 +1,11 @@
+@* A form, not a link: logout is POST-only with an antiforgery check (see Program.cs). *@
+<form action="Account/Logout" method="post" class="@FormClass">
+    <AntiforgeryToken />
+    <button type="submit" class="@ButtonClass">@ChildContent</button>
+</form>
+
+@code {
+    [Parameter] public string? FormClass { get; set; }
+    [Parameter] public string? ButtonClass { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

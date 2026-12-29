@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/BlazorServerExample/BlazorServerExample.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Kolev.RavenDB.AspNetCore.Identity/Kolev.RavenDB.AspNetCore.Identity.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Kolev.RavenDB.AspNetCore.Identity.Tests/Kolev.RavenDB.AspNetCore.Identity.Tests.csproj" />
+  </Folder>
+</Solution>

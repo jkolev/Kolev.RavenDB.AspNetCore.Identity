@@ -1,0 +1,131 @@
+# Kolev.RavenDB.AspNetCore.Identity
+
+[![CI](https://github.com/jkolev/Kolev.RavenDB.AspNetCore.Identity/actions/workflows/ci.yml/badge.svg)](https://github.com/jkolev/Kolev.RavenDB.AspNetCore.Identity/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManager` and `SignInManager` with users stored as RavenDB documents.
+
+Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
+
+> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login and claims flows. Roles and two-factor authentication are not implemented yet; see [Limitations](#limitations).
+
+## Features
+
+- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore` and `IUserClaimStore`.
+- Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
+- Lookups by email, user name and login read the reservation directly, so they never see a stale index.
+- Optimistic concurrency through `ConcurrencyStamp`: a stale update or delete returns `ConcurrencyFailure`.
+- Extend `RavenIdentityUser` with your own properties.
+- Depends only on `Microsoft.Extensions.Identity.Core`, so it also works in worker services and console tools, not just ASP.NET Core apps.
+
+## Requirements
+
+- .NET 10
+- RavenDB 7.x (tested with RavenDB.Client 7.2)
+
+## Installation
+
+The package isn't on NuGet yet. Until it is, reference the project from source:
+
+```bash
+git clone https://github.com/jkolev/Kolev.RavenDB.AspNetCore.Identity.git
+dotnet add <your-project> reference Kolev.RavenDB.AspNetCore.Identity/src/Kolev.RavenDB.AspNetCore.Identity
+```
+
+## Getting started
+
+Define your user type:
+
+```csharp
+using Kolev.RavenDB.AspNetCore.Identity.Models;
+
+public class ApplicationUser : RavenIdentityUser
+{
+    public string? DisplayName { get; set; }
+}
+```
+
+Register RavenDB and the stores:
+
+```csharp
+using Kolev.RavenDB.AspNetCore.Identity.Extensions;
+using Raven.Client.Documents;
+using Raven.Client.Documents.Session;
+
+var store = new DocumentStore
+{
+    Urls = ["http://localhost:8080"],
+    Database = "MyApp"
+}.Initialize();
+
+builder.Services.AddSingleton(store);
+builder.Services.AddScoped<IAsyncDocumentSession>(_ => store.OpenAsyncSession());
+
+builder.Services.AddIdentityCore<ApplicationUser>(options => options.User.RequireUniqueEmail = true)
+    .AddRavenDbIdentityStores<ApplicationUser>()
+    .AddSignInManager()
+    .AddDefaultTokenProviders();
+```
+
+The store takes the scoped `IAsyncDocumentSession` for reads. Create, update and delete open their own short-lived cluster-wide session on the same database and commit immediately, so you don't need to call `SaveChangesAsync` for Identity changes.
+
+See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete Blazor app with registration, login and logout.
+
+## How uniqueness works
+
+| Value | Compare/exchange key |
+| --- | --- |
+| Email | `emails/{email-lowercase}` |
+| User name | `usernames/{username-lowercase}` |
+| External login | `logins/{sha256 of provider and key}` |
+
+Each key's value is the owning user's ID. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
+
+- **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written.
+- **Update** checks `ConcurrencyStamp`, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
+- **Delete** removes the user and its reservations together.
+
+Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and `ConcurrencyStamp` cover what the guards would protect. The stamp check isn't atomic with the write, so two updates in the same instant can both succeed.
+
+If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/` and `logins/` reservations too. Otherwise those values stay blocked.
+
+## Document IDs
+
+IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
+
+```csharp
+store.Conventions.RegisterAsyncIdConvention<ApplicationUser>(
+    (database, user) => Task.FromResult($"ApplicationUsers/{user.Email}"));
+```
+
+## Existing data
+
+Users saved by earlier, hand-copied versions of this store keep working:
+
+- Users without user name or login reservations are found through an index query. Their reservations are created on their next update.
+- Claims saved as serialized `System.Security.Claims.Claim` objects load into the new `RavenIdentityUserClaim` type.
+- An `emails/` reservation with an empty value, left behind by an interrupted create in the old implementation, is treated as not found by `FindByEmailAsync` but still blocks that email. Delete such keys manually.
+
+## Limitations
+
+- **Roles:** `RavenRoleStore` throws `NotImplementedException`, and the user-role methods on `RavenUserStore` are no-ops (users have no roles).
+- **Two-factor authentication:** authenticator keys and recovery codes (`IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`) aren't implemented.
+- **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
+- `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.
+
+## Building and testing
+
+```bash
+dotnet build
+dotnet test
+```
+
+The tests run against an embedded RavenDB server, one fresh database per test. No license is needed: without one the server runs with the limited AGPL feature set, which is enough. To use a license, set `RAVEN_License` or `RAVEN_LicensePath`.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
