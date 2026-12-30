@@ -78,16 +78,17 @@ See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete 
 | Email | `emails/{email-lowercase}` |
 | User name | `usernames/{username-lowercase}` |
 | External login | `logins/{sha256 of provider and key}` |
+| Concurrency stamp | `userstamps/{user-id-lowercase}` |
 
-Each key's value is the owning user's ID. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
+Each reservation's value is the owning user's ID; a `userstamps/` value is the user's current `ConcurrencyStamp`. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
 
 - **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written.
-- **Update** checks `ConcurrencyStamp`, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
+- **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
 - **Delete** removes the user and its reservations together.
 
-Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and `ConcurrencyStamp` cover what the guards would protect. The stamp check isn't atomic with the write, so two updates in the same instant can both succeed.
+Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and the `userstamps/` value cover what the guards would protect: the transaction only commits if that value hasn't changed since it was read, so of two updates based on the same copy, the second fails with `ConcurrencyFailure`. Users saved before `userstamps/` values existed get one on their next update. Writes made through a regular session aren't checked against it, so a later update through the store, based on a copy loaded before that write, can overwrite it.
 
-If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/` and `logins/` reservations too. Otherwise those values stay blocked.
+If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/` and `userstamps/` values too. Otherwise that email, user name and those logins stay blocked.
 
 ## Document IDs
 
