@@ -103,6 +103,8 @@ public class RavenUserStore<TUser> :
 
         writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
         writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
+        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
+            Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id), user.ConcurrencyStamp);
 
         var loginKeys = LoginKeysFor(user);
         foreach (var loginKey in loginKeys)
@@ -171,6 +173,17 @@ public class RavenUserStore<TUser> :
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
 
+        // The save is conditional on this value's index, which closes the gap between the check above and the
+        // write. Null for users stored before stamp keys existed; creating it is conditional too.
+        var stampKey = Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id);
+        var stampReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(stampKey, cancellationToken);
+        if (stampReservation != null &&
+            !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
         var previousConcurrencyStamp = user.ConcurrencyStamp;
         var previousUserName = user.UserName;
 
@@ -188,7 +201,10 @@ public class RavenUserStore<TUser> :
         var oldUserName = stored.UserName;
         var userNameChanged = !string.Equals(oldUserName, user.UserName, StringComparison.OrdinalIgnoreCase);
 
-        // Save the caller's instance instead.
+        // Save the caller's instance instead, keeping the stored metadata (such as @expires or custom keys).
+        var storedMetadata = writeSession.Advanced.GetMetadataFor(stored)
+            .Where(m => !ServerManagedMetadataKeys.Contains(m.Key))
+            .ToList();
         writeSession.Advanced.Evict(stored);
 
         var emailKey = Conventions.CompareExchangeKeyFor(newEmail.Value);
@@ -284,6 +300,24 @@ public class RavenUserStore<TUser> :
         user.ConcurrencyStamp = Guid.NewGuid().ToString();
         await writeSession.StoreAsync(user, user.Id, cancellationToken);
 
+        var metadata = writeSession.Advanced.GetMetadataFor(user);
+        foreach (var (key, value) in storedMetadata)
+        {
+            if (!metadata.ContainsKey(key))
+            {
+                metadata[key] = value;
+            }
+        }
+
+        if (stampReservation == null)
+        {
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(stampKey, user.ConcurrencyStamp);
+        }
+        else
+        {
+            stampReservation.Value = user.ConcurrencyStamp;
+        }
+
         try
         {
             await writeSession.SaveChangesAsync(cancellationToken);
@@ -317,6 +351,9 @@ public class RavenUserStore<TUser> :
 
             return await DescribeReservationConflictAsync(user.Id, cancellationToken, candidates.ToArray());
         }
+
+        // The request session's copy has an old snapshot; a later SaveChanges there would write it back.
+        await EvictFromRequestSessionAsync(user.Id, cancellationToken);
 
         return IdentityResult.Success;
     }
@@ -358,6 +395,20 @@ public class RavenUserStore<TUser> :
             await DeleteOwnedReservationAsync(writeSession, loginKey, user.Id, cancellationToken);
         }
 
+        // Deleting by index makes the delete fail if an update commits first.
+        var stampReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id),
+                cancellationToken);
+        if (stampReservation != null)
+        {
+            if (!string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+            {
+                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+            }
+
+            writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
+        }
+
         try
         {
             await writeSession.SaveChangesAsync(cancellationToken);
@@ -369,10 +420,7 @@ public class RavenUserStore<TUser> :
         }
 
         // Otherwise the request session could write the deleted user back.
-        if (_session.Advanced.IsLoaded(user.Id))
-        {
-            _session.Advanced.Evict(user);
-        }
+        await EvictFromRequestSessionAsync(user.Id, cancellationToken);
 
         return IdentityResult.Success;
     }
@@ -706,8 +754,10 @@ public class RavenUserStore<TUser> :
 
     /// <summary>Opens a cluster-wide session for writes on the request session's database.</summary>
     /// <remarks>
-    /// Atomic guards are off so apps can still save users through regular sessions; reservations and
-    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/> cover what they would protect.
+    /// Atomic guards are off so apps can still save users through regular sessions. Reservations, and the
+    /// per-user stamp key (<see cref="Conventions.ConcurrencyStampCompareExchangeKeyFor"/>) that holds
+    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/>, cover what they would protect. Writes made through a
+    /// regular session aren't checked against them.
     /// </remarks>
     protected virtual IAsyncDocumentSession OpenClusterWideSession() =>
         _session.Advanced.DocumentStore.OpenAsyncSession(new SessionOptions
@@ -716,6 +766,36 @@ public class RavenUserStore<TUser> :
             TransactionMode = TransactionMode.ClusterWide,
             DisableAtomicDocumentWritesInClusterWideTransaction = true
         });
+
+    /// <summary>Metadata the client or server sets on every save; everything else is carried over on update.</summary>
+    private static readonly HashSet<string> ServerManagedMetadataKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        Raven.Client.Constants.Documents.Metadata.Id,
+        Raven.Client.Constants.Documents.Metadata.ChangeVector,
+        Raven.Client.Constants.Documents.Metadata.LastModified,
+        Raven.Client.Constants.Documents.Metadata.Flags,
+        Raven.Client.Constants.Documents.Metadata.Collection,
+        Raven.Client.Constants.Documents.Metadata.RavenClrType,
+        Raven.Client.Constants.Documents.Metadata.Attachments,
+        Raven.Client.Constants.Documents.Metadata.Counters,
+        Raven.Client.Constants.Documents.Metadata.TimeSeries
+    };
+
+    /// <summary>Evicts whichever instance the request session tracks for <paramref name="userId"/>.</summary>
+    /// <remarks>The tracked instance may not be the caller's, so it is looked up by ID (no server request).</remarks>
+    private async Task EvictFromRequestSessionAsync(string userId, CancellationToken cancellationToken)
+    {
+        if (!_session.Advanced.IsLoaded(userId))
+        {
+            return;
+        }
+
+        var tracked = await _session.LoadAsync<TUser>(userId, cancellationToken);
+        if (tracked != null)
+        {
+            _session.Advanced.Evict(tracked);
+        }
+    }
 
     private static bool IsConcurrencyConflict(Exception e) =>
         e is ConcurrencyException or ClusterTransactionConcurrencyException;

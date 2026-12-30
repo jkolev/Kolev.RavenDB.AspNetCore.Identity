@@ -45,6 +45,19 @@ public static class Conventions
         return LoginReservationKeyPrefix + Convert.ToHexStringLower(bytes);
     }
 
+    /// <summary>Prefix of the compare/exchange keys that hold each user's current concurrency stamp.</summary>
+    public const string ConcurrencyStampKeyPrefix = "userstamps/";
+
+    /// <summary>Gets the concurrency stamp key for a user: <c>userstamps/{userId}</c>.</summary>
+    /// <remarks>
+    /// Updated in the same cluster-wide transaction as the user document, so two writers that loaded the same
+    /// stamp can't both commit.
+    /// </remarks>
+    public static string ConcurrencyStampCompareExchangeKeyFor(string userId)
+    {
+        return ConcurrencyStampKeyPrefix + userId.ToLowerInvariant();
+    }
+
     /// <summary>
     /// Gets the collection name of the specified type.
     /// </summary>
