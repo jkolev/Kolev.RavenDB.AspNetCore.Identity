@@ -7,11 +7,12 @@ ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManage
 
 Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
 
-> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login and claims flows. Roles and two-factor authentication are not implemented yet; see [Limitations](#limitations).
+> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login, claims and role flows. Two-factor authentication is not implemented yet; see [Limitations](#limitations).
 
 ## Features
 
 - `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore` and `IUserClaimStore`.
+- `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
 - Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
 - Lookups by email, user name and login read the reservation directly, so they never see a stale index.
 - Optimistic concurrency through `ConcurrencyStamp`: a stale update or delete returns `ConcurrencyFailure`.
@@ -90,6 +91,25 @@ Atomic document guards are turned off for these sessions, so your app can still 
 
 If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/` and `userstamps/` values too. Otherwise that email, user name and those logins stay blocked.
 
+## Roles
+
+To use roles, register both types. With `AddIdentityCore`, also call `AddRoles` so you get a `RoleManager` and role claims at sign-in (`AddIdentity<TUser, TRole>` does this for you):
+
+```csharp
+builder.Services.AddIdentityCore<ApplicationUser>(options => options.User.RequireUniqueEmail = true)
+    .AddRoles<RavenIdentityRole>()
+    .AddRavenDbIdentityStores<ApplicationUser, RavenIdentityRole>()
+    .AddSignInManager()
+    .AddDefaultTokenProviders();
+```
+
+- **Role IDs come from the name:** the role `Admin` is stored as `RavenIdentityRoles/admin` (your role type's collection, then the lowercased name). Names are unique without an extra reservation, and `FindByNameAsync` is a direct load. Because of that, a role can't be renamed: an update that changes the normalized name fails with `RoleRenameNotSupported`. Changing only the case of the display name is fine.
+- **Membership lives on the user:** `RavenIdentityUser.Roles` holds lowercased role names, such as `admin`, and is saved with the user. `GetRolesAsync` returns the roles' display names, which role claims and `[Authorize(Roles = "Admin")]` compare exactly. `AddToRoleAsync` throws `InvalidOperationException` if the role doesn't exist.
+- **Concurrency:** role create, update and delete are conditional on the document's change vector. A duplicate name returns `DuplicateRoleName` and a stale copy returns `ConcurrencyFailure`.
+- **Deleting a role** also removes it from every user, so recreating a role with the same name doesn't give old members their access back. That step runs after the role is deleted and waits up to `MembershipCleanupStaleTimeout` (30 seconds) for the users index; if it times out, the delete throws, and some users still list the role until you delete it again or remove it yourself.
+
+With `AddRavenDbIdentityStores<TUser>()` alone, users have no roles and `UserManager.SupportsUserRole` is `false`.
+
 ## Document IDs
 
 IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
@@ -109,7 +129,8 @@ Users saved by earlier, hand-copied versions of this store keep working:
 
 ## Limitations
 
-- **Roles:** `RavenRoleStore` throws `NotImplementedException`, and the user-role methods on `RavenUserStore` are no-ops (users have no roles).
+- **Roles:** roles can't be renamed (see [Roles](#roles)), and role claims (`IRoleClaimStore`) and `IQueryableRoleStore` aren't implemented.
+- `GetUsersInRoleAsync` uses an index, so very recent changes may be missing.
 - **Two-factor authentication:** authenticator keys and recovery codes (`IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`) aren't implemented.
 - **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
 - `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.

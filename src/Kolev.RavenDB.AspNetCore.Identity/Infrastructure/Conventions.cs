@@ -91,7 +91,14 @@ public static class Conventions
     public static string RoleIdFor<TRole>(string roleName, IDocumentStore db)
         where TRole : RavenIdentityRole
     {
-        var roleNameLowered = roleName.ToLowerInvariant();
-        return CollectionNameWithSeparator<TRole>(db) + roleNameLowered;
+        return CollectionNameWithSeparator<TRole>(db) + RoleMembershipKeyFor(roleName);
+    }
+
+    /// <summary>
+    /// Gets the value stored in <see cref="RavenIdentityUser.Roles"/> for a role: its normalized name, lowercased.
+    /// </summary>
+    public static string RoleMembershipKeyFor(string normalizedRoleName)
+    {
+        return normalizedRoleName.ToLowerInvariant();
     }
 }

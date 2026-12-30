@@ -12,9 +12,13 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Extensions;
 public static class IdentityBuilderExtensions
 {
     /// <summary>
-    /// Registers RavenDB user and role stores.
+    /// Registers RavenDB user and role stores, including user role membership.
     /// Configure ID generation conventions directly on DocumentStore.Conventions before calling Initialize().
     /// </summary>
+    /// <remarks>
+    /// With <c>AddIdentityCore</c>, also call <c>AddRoles&lt;TRole&gt;()</c> to get a <see cref="RoleManager{TRole}"/>
+    /// and role claims at sign-in. <c>AddIdentity&lt;TUser, TRole&gt;</c> does that already.
+    /// </remarks>
     /// <typeparam name="TUser">The type of the user.</typeparam>
     /// <typeparam name="TRole">The type of the role.</typeparam>
     /// <param name="builder">The builder.</param>
@@ -36,8 +40,8 @@ public static class IdentityBuilderExtensions
 #pragma warning restore CS0618
         });
 
-        builder.Services.AddScoped<IUserStore<TUser>, RavenUserStore<TUser>>();
-        builder.Services.AddScoped<IRoleStore<TRole>, RavenRoleStore<TRole>>();
+        builder.Services.AddScoped<IUserStore<TUser>, RavenUserStore<TUser, TRole>>();
+        builder.Services.AddScoped<IRoleStore<TRole>, RavenRoleStore<TRole, TUser>>();
 
         return builder;
     }
@@ -46,6 +50,7 @@ public static class IdentityBuilderExtensions
     /// Registers RavenDB user store only (without role store).
     /// Configure ID generation conventions directly on DocumentStore.Conventions before calling Initialize().
     /// </summary>
+    /// <remarks>Users have no roles: <see cref="UserManager{TUser}.SupportsUserRole"/> is false.</remarks>
     /// <typeparam name="TUser">The type of the user.</typeparam>
     /// <param name="builder">The builder.</param>
     /// <param name="configure">Options configuration callback for identity integration.</param>

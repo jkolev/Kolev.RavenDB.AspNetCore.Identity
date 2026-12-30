@@ -16,6 +16,11 @@ public class TestUser : RavenIdentityUser
     public string? DisplayName { get; set; }
 }
 
+public class TestRole : RavenIdentityRole
+{
+    public string? Description { get; set; }
+}
+
 /// <summary>
 /// A fresh embedded database per test, with Identity wired like an app: singleton store, scoped request session.
 /// </summary>
@@ -52,13 +57,23 @@ public abstract class IdentityTestBase : RavenTestDriver
         services.AddAuthentication();
         services.AddSingleton(Store);
         services.AddScoped(sp => sp.GetRequiredService<IDocumentStore>().OpenAsyncSession(database));
-        services
+        var identity = services
             .AddIdentityCore<TestUser>(o => o.User.RequireUniqueEmail = true)
-            .AddSignInManager()
-            .AddRavenDbIdentityStores<TestUser>();
+            .AddSignInManager();
+        if (UseRoles)
+        {
+            identity.AddRoles<TestRole>().AddRavenDbIdentityStores<TestUser, TestRole>();
+        }
+        else
+        {
+            identity.AddRavenDbIdentityStores<TestUser>();
+        }
 
         return services.BuildServiceProvider();
     }
+
+    /// <summary>Registers <see cref="TestRole"/> and the role stores. Read from the base constructor.</summary>
+    protected virtual bool UseRoles => false;
 
     /// <summary>A new "request" with its own session.</summary>
     protected AsyncServiceScope NewScope() => _services.CreateAsyncScope();
