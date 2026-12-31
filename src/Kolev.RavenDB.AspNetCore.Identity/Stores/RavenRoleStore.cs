@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Logging;
 using Raven.Client.Documents;
 using Raven.Client.Documents.Operations;
+using Raven.Client.Documents.Operations.CompareExchange;
 using Raven.Client.Documents.Queries;
 using Raven.Client.Documents.Session;
 using Raven.Client.Exceptions;
@@ -13,19 +14,23 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Stores;
 
 /// <summary>Stores <typeparamref name="TRole"/> documents for <see cref="RoleManager{TRole}"/>.</summary>
 /// <typeparam name="TRole">The role type.</typeparam>
-/// <typeparam name="TUser">The user type; deleting a role removes it from these users.</typeparam>
+/// <typeparam name="TUser">The user type; deleting a role removes its ID from these users.</typeparam>
 /// <remarks>
-/// Reads use the request session. Create, update and delete open their own session and commit immediately. Each
-/// write is conditional on the document's change vector, so a write based on an outdated copy fails with
-/// ConcurrencyFailure.
+/// <para>
+/// Role IDs come from your RavenDB conventions, like user IDs. Names are kept unique by a
+/// <c>roles/{name}</c> compare/exchange reservation (<see cref="Conventions.RoleNameCompareExchangeKeyFor"/>)
+/// whose value is the role's ID, so a role can be renamed and lookups by name never use an index.
+/// </para>
+/// <para>
+/// Reads use the request session. Create, update and delete open their own cluster-wide session and commit the
+/// role document, its name reservation and its <c>rolestamps/</c> value together, so a write based on an outdated
+/// copy fails with ConcurrencyFailure and a taken name fails with DuplicateRoleName.
+/// </para>
 /// </remarks>
 public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     where TRole : RavenIdentityRole, new()
     where TUser : RavenIdentityUser
 {
-    /// <summary>The error code returned when an update would change a role's normalized name.</summary>
-    public const string RoleRenameNotSupportedCode = "RoleRenameNotSupported";
-
     private bool _disposed;
     private readonly IAsyncDocumentSession _session;
     private readonly ILogger _logger;
@@ -41,7 +46,7 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     /// <summary>Describes errors returned in <see cref="IdentityResult"/>s.</summary>
     public IdentityErrorDescriber ErrorDescriber { get; set; }
 
-    /// <summary>How long deleting a role waits for the users index to catch up before removing the role from users.</summary>
+    /// <summary>How long deleting a role waits for the users index before removing the role's ID from users.</summary>
     public TimeSpan MembershipCleanupStaleTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public void Dispose()
@@ -51,42 +56,44 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
 
     /// <inheritdoc />
     /// <remarks>
-    /// Sets <see cref="RavenIdentityRole.Id"/> from the normalized name, replacing any value it had. A name ending in
-    /// <c>/</c> or <c>|</c> returns InvalidRoleName, because RavenDB would generate a different ID for it. If the save
-    /// fails with an exception, the new ID and stamp stay on the role, because the save may have committed; a retry
-    /// then returns DuplicateRoleName if it did.
+    /// A name ending in <c>/</c> or <c>|</c> returns InvalidRoleName: RavenDB doesn't accept compare/exchange keys
+    /// with those endings in a cluster-wide transaction. If the save fails with an exception other than a conflict,
+    /// the new ID and stamp stay on the role, because the save may have committed; a retry then returns
+    /// DuplicateRoleName if it did.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var normalizedName = NormalizedNameOf(role);
-
-        if (normalizedName.EndsWith('/') || normalizedName.EndsWith('|'))
+        if (!IsValidName(normalizedName))
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
         }
+        var nameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
 
         var previousId = role.Id;
         var previousConcurrencyStamp = role.ConcurrencyStamp;
-        role.Id = Conventions.RoleIdFor<TRole>(normalizedName, Store);
         role.ConcurrencyStamp = Guid.NewGuid().ToString();
 
-        using var writeSession = OpenWriteSession();
-        // An empty change vector means the document must not exist yet.
-        await writeSession.StoreAsync(role, string.Empty, role.Id, cancellationToken);
+        using var writeSession = OpenClusterWideSession();
+        await writeSession.StoreAsync(role, cancellationToken);
+        var roleId = IdOf(role);
+
+        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(nameKey, roleId);
+        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
+            Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId), role.ConcurrencyStamp);
 
         try
         {
             await writeSession.SaveChangesAsync(cancellationToken);
         }
-        catch (ConcurrencyException e)
+        catch (Exception e) when (IsConcurrencyConflict(e))
         {
-            // Nothing was saved, so undo the in-memory changes.
-            var attemptedId = role.Id;
+            // Rejected as a whole, so nothing was saved; undo the in-memory changes.
             role.Id = previousId;
             role.ConcurrencyStamp = previousConcurrencyStamp;
-            _logger.LogInformation(e, "Role {RoleId} already exists", attemptedId);
-            return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
+            _logger.LogInformation(e, "Role name {RoleName} or role {RoleId} is already taken", normalizedName, roleId);
+            return await DescribeConflictAsync(nameKey, roleId: null, role.Name ?? normalizedName, cancellationToken);
         }
 
         return IdentityResult.Success;
@@ -94,50 +101,75 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
 
     /// <inheritdoc />
     /// <remarks>
-    /// Fails with <see cref="RoleRenameNotSupportedCode"/> if the normalized name changed, because the document ID
-    /// is derived from it. Changing only the display name's case is allowed.
+    /// A changed normalized name moves the name reservation in the same transaction, so renaming a role is
+    /// supported and doesn't touch its users, who hold the role's ID.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
-
-        if (!string.Equals(Conventions.RoleIdFor<TRole>(NormalizedNameOf(role), Store), roleId,
-                StringComparison.OrdinalIgnoreCase))
+        var normalizedName = NormalizedNameOf(role);
+        if (!IsValidName(normalizedName))
         {
-            return IdentityResult.Failed(new IdentityError
-            {
-                Code = RoleRenameNotSupportedCode,
-                Description = "A role's name can't change after it is created. Create a new role and move its users."
-            });
+            return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
         }
 
-        using var writeSession = OpenWriteSession();
+        using var writeSession = OpenClusterWideSession();
+
         var stored = await writeSession.LoadAsync<TRole>(roleId, cancellationToken);
-        if (stored == null || !string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal))
+        var stampReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId),
+                cancellationToken);
+        if (stored == null || stampReservation == null ||
+            !string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal) ||
+            !string.Equals(stampReservation.Value, role.ConcurrencyStamp, StringComparison.Ordinal))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
 
-        // Save the caller's instance, conditional on the version just checked.
-        var changeVector = writeSession.Advanced.GetChangeVectorFor(stored);
+        var oldNameKey = Conventions.RoleNameCompareExchangeKeyFor(NormalizedNameOf(stored));
+        var newNameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
+        if (!string.Equals(oldNameKey, newNameKey, StringComparison.Ordinal))
+        {
+            var newNameReservation = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValueAsync<string>(newNameKey, cancellationToken);
+            if (newNameReservation == null)
+            {
+                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(newNameKey, roleId);
+            }
+            else if (newNameReservation.Value != roleId)
+            {
+                return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
+            }
+
+            var oldNameReservation = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValueAsync<string>(oldNameKey, cancellationToken);
+            if (oldNameReservation?.Value == roleId)
+            {
+                writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(oldNameReservation);
+            }
+        }
+
+        // Save the caller's instance, keeping the stored metadata.
         var metadata = DocumentMetadata.Capture(writeSession, stored);
         writeSession.Advanced.Evict(stored);
 
         var previousConcurrencyStamp = role.ConcurrencyStamp;
         role.ConcurrencyStamp = Guid.NewGuid().ToString();
-        await writeSession.StoreAsync(role, changeVector, roleId, cancellationToken);
+        await writeSession.StoreAsync(role, roleId, cancellationToken);
         DocumentMetadata.Restore(writeSession, role, metadata);
+        // Conditional on its index: a write that committed after the check above makes this save fail.
+        stampReservation.Value = role.ConcurrencyStamp;
 
         try
         {
             await writeSession.SaveChangesAsync(cancellationToken);
         }
-        catch (ConcurrencyException e)
+        catch (Exception e) when (IsConcurrencyConflict(e))
         {
             role.ConcurrencyStamp = previousConcurrencyStamp;
             _logger.LogInformation(e, "Concurrency conflict updating role {RoleId}", roleId);
-            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+            return await DescribeConflictAsync(newNameKey, roleId, role.Name ?? normalizedName, cancellationToken);
         }
 
         await EvictFromRequestSessionAsync(roleId, cancellationToken);
@@ -146,38 +178,50 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
 
     /// <inheritdoc />
     /// <remarks>
-    /// Then removes the role from every <typeparamref name="TUser"/> that has it, so recreating a role with the same
-    /// name doesn't give those users their membership back. That second step doesn't change the users'
-    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/>. If it fails (for example, the users index stays stale past
-    /// <see cref="MembershipCleanupStaleTimeout"/>), the exception propagates with the role already deleted; calling
-    /// DeleteAsync again runs the cleanup again and returns Success.
+    /// Deletes the role with its name reservation and stamp value, then removes its ID from every
+    /// <typeparamref name="TUser"/>. That second step only tidies up: a new role never reuses the ID, so a user who
+    /// still lists it (for example because the step failed or raced with a save) doesn't get any role back. Its
+    /// failure is logged, not thrown. Deleting a role that is already gone (an earlier call, or a delete outside the
+    /// store) releases its name reservation and stamp value if they still point at it, reruns the cleanup and
+    /// returns Success.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
-        // From the ID, not the caller's instance, whose name may have unsaved changes.
-        var membershipKey = MembershipKeyFor(roleId, role);
 
-        using (var writeSession = OpenWriteSession())
+        using (var writeSession = OpenClusterWideSession())
         {
             var stored = await writeSession.LoadAsync<TRole>(roleId, cancellationToken);
             if (stored != null)
             {
-                if (!string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal))
+                var stampReservation = await writeSession.Advanced.ClusterTransaction
+                    .GetCompareExchangeValueAsync<string>(
+                        Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId), cancellationToken);
+                if (stampReservation == null ||
+                    !string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal) ||
+                    !string.Equals(stampReservation.Value, role.ConcurrencyStamp, StringComparison.Ordinal))
                 {
                     return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
                 }
 
-                var changeVector = writeSession.Advanced.GetChangeVectorFor(stored);
-                writeSession.Advanced.Evict(stored);
-                writeSession.Delete(roleId, changeVector);
+                writeSession.Delete(stored);
+                // Deleting by index makes the delete fail if an update commits first.
+                writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
+
+                var nameReservation = await writeSession.Advanced.ClusterTransaction
+                    .GetCompareExchangeValueAsync<string>(
+                        Conventions.RoleNameCompareExchangeKeyFor(NormalizedNameOf(stored)), cancellationToken);
+                if (nameReservation?.Value == roleId)
+                {
+                    writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(nameReservation);
+                }
 
                 try
                 {
                     await writeSession.SaveChangesAsync(cancellationToken);
                 }
-                catch (ConcurrencyException e)
+                catch (Exception e) when (IsConcurrencyConflict(e))
                 {
                     _logger.LogInformation(e, "Concurrency conflict deleting role {RoleId}", roleId);
                     return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
@@ -185,13 +229,41 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
             }
             else
             {
-                // Already deleted, for example by an earlier call whose cleanup below failed.
-                _logger.LogInformation("Role {RoleId} is already deleted; removing it from users again", roleId);
+                // Already deleted, by an earlier call or outside the store. Release what still points at it.
+                _logger.LogInformation("Role {RoleId} is already deleted; releasing its leftovers", roleId);
+                var nameReservation = await writeSession.Advanced.ClusterTransaction
+                    .GetCompareExchangeValueAsync<string>(
+                        Conventions.RoleNameCompareExchangeKeyFor(NormalizedNameOf(role)), cancellationToken);
+                if (nameReservation?.Value == roleId)
+                {
+                    writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(nameReservation);
+                }
+
+                var stampReservation = await writeSession.Advanced.ClusterTransaction
+                    .GetCompareExchangeValueAsync<string>(
+                        Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId), cancellationToken);
+                if (stampReservation != null)
+                {
+                    writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
+                }
+
+                if (nameReservation?.Value == roleId || stampReservation != null)
+                {
+                    try
+                    {
+                        await writeSession.SaveChangesAsync(cancellationToken);
+                    }
+                    catch (Exception e) when (IsConcurrencyConflict(e))
+                    {
+                        // Someone else released or reused them first; nothing left to do here.
+                        _logger.LogInformation(e, "Leftovers of role {RoleId} changed while releasing them", roleId);
+                    }
+                }
             }
         }
 
         await EvictFromRequestSessionAsync(roleId, cancellationToken);
-        await RemoveRoleFromUsersAsync(membershipKey, cancellationToken);
+        await RemoveRoleFromUsersAsync(roleId, cancellationToken);
         return IdentityResult.Success;
     }
 
@@ -238,13 +310,14 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     }
 
     /// <inheritdoc />
-    /// <remarks>A direct load by ID, so it never sees a stale index.</remarks>
+    /// <remarks>Reads the name reservation, then loads the role, so it never sees a stale index.</remarks>
     public virtual async Task<TRole?> FindByNameAsync(string normalizedRoleName, CancellationToken cancellationToken)
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
-        return await _session.LoadIfExistsAsync<TRole>(Conventions.RoleIdFor<TRole>(normalizedRoleName, Store),
-            cancellationToken);
+
+        var roleId = await RoleLookup.FindRoleIdAsync(Store, DatabaseName, normalizedRoleName, cancellationToken);
+        return roleId == null ? null : await _session.LoadIfExistsAsync<TRole>(roleId, cancellationToken);
     }
 
     private IDocumentStore Store => _session.Advanced.DocumentStore;
@@ -253,19 +326,30 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     protected string DatabaseName =>
         (_session as InMemoryDocumentSessionOperations)?.DatabaseName ?? Store.Database;
 
-    /// <summary>Opens a session for writes on the request session's database.</summary>
-    protected virtual IAsyncDocumentSession OpenWriteSession() => Store.OpenAsyncSession(DatabaseName);
+    /// <summary>Opens a cluster-wide session for writes on the request session's database.</summary>
+    /// <remarks>
+    /// Atomic guards are off, as in the user store; the <c>rolestamps/</c> value covers what they would protect.
+    /// </remarks>
+    protected virtual IAsyncDocumentSession OpenClusterWideSession() =>
+        Store.OpenAsyncSession(new SessionOptions
+        {
+            Database = DatabaseName,
+            TransactionMode = TransactionMode.ClusterWide,
+            DisableAtomicDocumentWritesInClusterWideTransaction = true
+        });
 
-    /// <summary>The membership key for a role: the part of its ID after the collection prefix.</summary>
-    private string MembershipKeyFor(string roleId, TRole role)
+    /// <summary>Maps a failed save to DuplicateRoleName if another role holds the name, else ConcurrencyFailure.</summary>
+    private async Task<IdentityResult> DescribeConflictAsync(string nameKey, string? roleId, string roleName,
+        CancellationToken cancellationToken)
     {
-        var prefix = Conventions.CollectionNameWithSeparator<TRole>(Store);
-        return roleId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && roleId.Length > prefix.Length
-            ? Conventions.RoleMembershipKeyFor(roleId[prefix.Length..])
-            : Conventions.RoleMembershipKeyFor(NormalizedNameOf(role));
+        var reservation = await Store.Operations.ForDatabase(DatabaseName)
+            .SendAsync(new GetCompareExchangeValueOperation<string>(nameKey), token: cancellationToken);
+        return reservation != null && reservation.Value != roleId
+            ? IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(roleName))
+            : IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
     }
 
-    private async Task RemoveRoleFromUsersAsync(string membershipKey, CancellationToken cancellationToken)
+    private async Task RemoveRoleFromUsersAsync(string roleId, CancellationToken cancellationToken)
     {
         var collection = Store.Conventions.GetCollectionName(typeof(TUser)).Replace("'", "\\'");
         var query = new IndexQuery
@@ -277,14 +361,23 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
                           u.Roles = u.Roles.filter(r => r !== $role);
                       }
                       """,
-            QueryParameters = new Parameters { ["role"] = membershipKey }
+            QueryParameters = new Parameters { ["role"] = roleId }
         };
 
-        // Not allowing stale results, so users added to the role just before the delete are included.
-        var operation = await Store.Operations.ForDatabase(DatabaseName).SendAsync(
-            new PatchByQueryOperation(query, new QueryOperationOptions { StaleTimeout = MembershipCleanupStaleTimeout }),
-            token: cancellationToken);
-        await operation.WaitForCompletionAsync(cancellationToken);
+        try
+        {
+            // Not allowing stale results, so users added to the role just before the delete are included.
+            var operation = await Store.Operations.ForDatabase(DatabaseName).SendAsync(
+                new PatchByQueryOperation(query,
+                    new QueryOperationOptions { StaleTimeout = MembershipCleanupStaleTimeout }),
+                token: cancellationToken);
+            await operation.WaitForCompletionAsync(cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogWarning(e,
+                "Couldn't remove deleted role {RoleId} from users; they keep an ID no role will reuse", roleId);
+        }
     }
 
     /// <summary>Evicts whichever instance the request session tracks for <paramref name="roleId"/>.</summary>
@@ -301,6 +394,13 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
             _session.Advanced.Evict(tracked);
         }
     }
+
+    /// <summary>False for names whose reservation key RavenDB would reject in a cluster-wide transaction.</summary>
+    private static bool IsValidName(string normalizedName) =>
+        !normalizedName.EndsWith('/') && !normalizedName.EndsWith('|');
+
+    private static bool IsConcurrencyConflict(Exception e) =>
+        e is ConcurrencyException or ClusterTransactionConcurrencyException;
 
     private static string NormalizedNameOf(TRole role)
     {

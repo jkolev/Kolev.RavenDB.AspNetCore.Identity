@@ -2,9 +2,9 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Models;
 
 /// <summary>A role stored as a RavenDB document. Extend it with your own properties.</summary>
 /// <remarks>
-/// The document ID comes from the normalized name (see
-/// <see cref="Infrastructure.Conventions.RoleIdFor{TRole}"/>), which keeps names unique and makes lookups by name
-/// a direct load. Because of that, a role's normalized name can't change after it is created.
+/// The document ID comes from your RavenDB conventions. Names are unique through a <c>roles/{name}</c>
+/// compare/exchange reservation (see <see cref="Infrastructure.Conventions.RoleNameCompareExchangeKeyFor"/>),
+/// and users hold the role's ID, so a role can be renamed.
 /// </remarks>
 public class RavenIdentityRole
 {

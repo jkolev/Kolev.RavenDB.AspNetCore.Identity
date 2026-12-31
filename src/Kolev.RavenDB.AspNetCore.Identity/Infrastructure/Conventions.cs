@@ -81,24 +81,23 @@ public static class Conventions
         return CollectionNameFor<T>(db) + db.Conventions.IdentityPartsSeparator;
     }
 
-    /// <summary>
-    /// Creates the ID for the role with the specified name.
-    /// </summary>
-    /// <typeparam name="TRole">The type of role.</typeparam>
-    /// <param name="roleName">The name of the role.</param>
-    /// <param name="db">The Raven database. Used for finding the collection name for <typeparamref name="TRole"/>s and the identity parts separator.</param>
-    /// <returns>An ID for the role with the specified name.</returns>
-    public static string RoleIdFor<TRole>(string roleName, IDocumentStore db)
-        where TRole : RavenIdentityRole
+    /// <summary>Prefix of the compare/exchange keys that keep role names unique.</summary>
+    public const string RoleNameReservationKeyPrefix = "roles/";
+
+    /// <summary>Gets the reservation key for a role name: <c>roles/{normalized-name-lowercase}</c>.</summary>
+    /// <remarks>Its value is the role's document ID.</remarks>
+    public static string RoleNameCompareExchangeKeyFor(string normalizedRoleName)
     {
-        return CollectionNameWithSeparator<TRole>(db) + RoleMembershipKeyFor(roleName);
+        return RoleNameReservationKeyPrefix + normalizedRoleName.ToLowerInvariant();
     }
 
-    /// <summary>
-    /// Gets the value stored in <see cref="RavenIdentityUser.Roles"/> for a role: its normalized name, lowercased.
-    /// </summary>
-    public static string RoleMembershipKeyFor(string normalizedRoleName)
+    /// <summary>Prefix of the compare/exchange keys that hold each role's current concurrency stamp.</summary>
+    public const string RoleConcurrencyStampKeyPrefix = "rolestamps/";
+
+    /// <summary>Gets the concurrency stamp key for a role: <c>rolestamps/{roleId}</c>.</summary>
+    /// <remarks>Updated in the same cluster-wide transaction as the role document, like the user stamp key.</remarks>
+    public static string RoleConcurrencyStampCompareExchangeKeyFor(string roleId)
     {
-        return normalizedRoleName.ToLowerInvariant();
+        return RoleConcurrencyStampKeyPrefix + roleId.ToLowerInvariant();
     }
 }
