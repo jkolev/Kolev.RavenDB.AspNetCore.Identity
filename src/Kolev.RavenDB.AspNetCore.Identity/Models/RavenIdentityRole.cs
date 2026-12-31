@@ -19,4 +19,10 @@ public class RavenIdentityRole
 
     /// <summary>Changes on every save; a save with an older value fails with ConcurrencyFailure.</summary>
     public virtual string? ConcurrencyStamp { get; set; }
+
+    /// <summary>
+    /// The role's claims, added to the principal of every member at sign-in. Saved with the role, so call
+    /// <c>RoleManager.AddClaimAsync</c> or <c>RemoveClaimAsync</c>, which save it for you.
+    /// </summary>
+    public virtual List<RavenIdentityRoleClaim> Claims { get; set; } = [];
 }
