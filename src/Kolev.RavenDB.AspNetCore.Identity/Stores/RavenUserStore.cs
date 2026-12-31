@@ -18,7 +18,6 @@ public class RavenUserStore<TUser> :
     IUserEmailStore<TUser>,
     IUserLoginStore<TUser>,
     IUserPhoneNumberStore<TUser>,
-    IUserRoleStore<TUser>,
     IUserSecurityStampStore<TUser>,
     IUserClaimStore<TUser>
     where TUser : RavenIdentityUser, new()
@@ -39,6 +38,9 @@ public class RavenUserStore<TUser> :
     /// Describes errors returned in <see cref="IdentityResult"/>s.
     /// </summary>
     public IdentityErrorDescriber ErrorDescriber { get; set; }
+
+    /// <summary>The request session, used for reads.</summary>
+    protected IAsyncDocumentSession Session => _session;
 
     public void Dispose()
     {
@@ -694,39 +696,6 @@ public class RavenUserStore<TUser> :
             .Distinct()
             .ToArray();
 
-    public Task AddToRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
-    {
-        // TODO: Implement role management once RavenRoleStore is implemented
-        return Task.CompletedTask;
-    }
-
-    public Task RemoveFromRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
-    {
-        // TODO: Implement role management once RavenRoleStore is implemented
-        return Task.CompletedTask;
-    }
-
-    public Task<IList<string>> GetRolesAsync(TUser user, CancellationToken cancellationToken)
-    {
-        // TODO: Implement role management once RavenRoleStore is implemented
-        // For now, return empty list to allow authentication to work
-        return Task.FromResult<IList<string>>(Array.Empty<string>());
-    }
-
-    public Task<bool> IsInRoleAsync(TUser user, string roleName, CancellationToken cancellationToken)
-    {
-        // TODO: Implement role management once RavenRoleStore is implemented
-        // For now, return false to allow authentication to work
-        return Task.FromResult(false);
-    }
-
-    public Task<IList<TUser>> GetUsersInRoleAsync(string roleName, CancellationToken cancellationToken)
-    {
-        // TODO: Implement role management once RavenRoleStore is implemented
-        // For now, return empty list to allow queries to work
-        return Task.FromResult<IList<TUser>>(Array.Empty<TUser>());
-    }
-
     public virtual Task SetSecurityStampAsync(TUser user, string stamp, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
@@ -795,14 +764,14 @@ public class RavenUserStore<TUser> :
         return candidates.Where(u => u.Claims.Any(c => c.Matches(claim))).ToList();
     }
 
-    private void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)
+    protected void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(user);
         token.ThrowIfCancellationRequested();
     }
 
-    private void ThrowIfDisposedOrCancelled(CancellationToken token)
+    protected void ThrowIfDisposedOrCancelled(CancellationToken token)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         token.ThrowIfCancellationRequested();
