@@ -7,12 +7,8 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Infrastructure;
 /// </summary>
 public class RavenDbIdentityOptions
 {
-    /// <summary>
-    /// Whether to use static indexes, defaults to false.
-    /// </summary>
-    /// <remarks>
-    /// Indexes need to be deployed to server in order for static index queries to work.
-    /// </remarks>
+    /// <summary>No effect: the stores look users up through compare/exchange values, loads and auto-indexes.</summary>
+    [Obsolete("No effect: the stores never query static indexes.")]
     public bool UseStaticIndexes { get; set; }
 
     /// <summary>No effect: <see cref="RavenUserStore{TUser}"/> always commits user writes immediately.</summary>

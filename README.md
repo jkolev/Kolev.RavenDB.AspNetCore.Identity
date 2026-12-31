@@ -82,7 +82,7 @@ See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete 
 
 Each reservation's value is the owning user's ID; a `userstamps/` value is the user's current `ConcurrencyStamp`. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
 
-- **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written.
+- **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written. A user without an email address gets no email reservation. If you set the user's `Id` before creating it and that ID is taken, the result is `DuplicateUserId`.
 - **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
 - **Delete** removes the user and its reservations together.
 
@@ -105,7 +105,7 @@ Users saved by earlier, hand-copied versions of this store keep working:
 
 - Users without user name or login reservations are found through an index query. Their reservations are created on their next update.
 - Claims saved as serialized `System.Security.Claims.Claim` objects load into the new `RavenIdentityUserClaim` type.
-- An `emails/` reservation with an empty value, left behind by an interrupted create in the old implementation, is treated as not found by `FindByEmailAsync` but still blocks that email. Delete such keys manually.
+- A reservation with an empty value, left behind by an interrupted create in the old implementation, is treated as free: `FindByEmailAsync` returns no user, and the next create or update that needs that email, user name or login takes it over.
 
 ## Limitations
 
