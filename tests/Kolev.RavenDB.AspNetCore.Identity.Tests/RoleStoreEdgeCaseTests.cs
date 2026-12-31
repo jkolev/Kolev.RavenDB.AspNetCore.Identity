@@ -58,7 +58,7 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task Delete_RoleAlreadyDeleted_RemovesItFromUsersAndSucceeds()
+    public async Task Delete_RoleDeletedOutsideTheStore_ReleasesItsNameAndRemovesItFromUsers()
     {
         var roleId = await CreateRoleAsync("Admin");
         var userId = await CreateUserAsync("alice@example.com");
@@ -70,9 +70,9 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
             copy = (await Roles(scope).FindByIdAsync(roleId))!;
         }
 
-        // As if an earlier delete removed the role, then its membership cleanup failed.
+        // As if an earlier delete half-failed, or a tool deleted the document directly.
         await DeleteRoleDocumentAsync(roleId);
-        Assert.Equal(["admin"], (await LoadFresh(userId))!.Roles);
+        Assert.Equal([roleId], (await LoadFresh(userId))!.Roles);
 
         await using (var scope = NewScope())
         {
@@ -81,15 +81,15 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
         }
 
         Assert.Empty((await LoadFresh(userId))!.Roles);
+        // The name is free again.
+        Assert.NotEqual(roleId, await CreateRoleAsync("Admin"));
     }
 
-    [Theory]
-    [InlineData("Admins", "DuplicateRoleName")] // Rejected by RoleValidator: the name is taken.
-    [InlineData("Writers", RavenRoleStore<TestRole, TestUser>.RoleRenameNotSupportedCode)] // Rejected by the store.
-    public async Task Delete_AfterFailedRename_RemovesTheDeletedRoleFromUsers(string newName, string expectedError)
+    [Fact]
+    public async Task Delete_AfterFailedRename_RemovesTheDeletedRoleFromUsers()
     {
         var editorsId = await CreateRoleAsync("Editors");
-        await CreateRoleAsync("Admins");
+        var adminsId = await CreateRoleAsync("Admins");
         var userId = await CreateUserAsync("alice@example.com");
         await AddToRolesAsync(userId, "Editors", "Admins");
 
@@ -97,15 +97,15 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
         {
             var roles = Roles(scope);
             var editors = await roles.FindByIdAsync(editorsId);
-            await roles.SetRoleNameAsync(editors!, newName);
-            Assert.Contains((await roles.UpdateAsync(editors!)).Errors, e => e.Code == expectedError);
+            await roles.SetRoleNameAsync(editors!, "Admins");
+            Assert.Contains((await roles.UpdateAsync(editors!)).Errors, e => e.Code == "DuplicateRoleName");
 
             // The instance still carries the rejected name.
             Assert.True((await roles.DeleteAsync(editors!)).Succeeded);
             Assert.True(await roles.RoleExistsAsync("Admins"));
         }
 
-        Assert.Equal(["admins"], (await LoadFresh(userId))!.Roles);
+        Assert.Equal([adminsId], (await LoadFresh(userId))!.Roles);
     }
 
     [Fact]
@@ -119,7 +119,7 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
         await using var scope = NewScope();
         var users = Users(scope);
         var user = await users.FindByIdAsync(userId);
-        Assert.Equal(["admin"], user!.Roles);
+        Assert.Equal([roleId], user!.Roles);
         Assert.False(await users.IsInRoleAsync(user, "Admin"));
         Assert.Empty(await users.GetRolesAsync(user));
     }
@@ -127,16 +127,20 @@ public class RoleStoreEdgeCaseTests : IdentityTestBase
     [Theory]
     [InlineData("Ops/")]
     [InlineData("Ops|")]
-    public async Task Create_NameEndingInIdGenerationCharacter_ReturnsInvalidRoleName(string name)
+    public async Task CreateOrRename_NameEndingInSlashOrPipe_ReturnsInvalidRoleName(string name)
     {
-        await using (var scope = NewScope())
-        {
-            var result = await Roles(scope).CreateAsync(new TestRole { Name = name });
-            Assert.False(result.Succeeded);
-            Assert.Contains(result.Errors, e => e.Code == "InvalidRoleName");
-        }
+        // RavenDB rejects compare/exchange keys with these endings in a cluster-wide transaction.
+        await using var scope = NewScope();
+        var roles = Roles(scope);
+        Assert.Contains((await roles.CreateAsync(new TestRole { Name = name })).Errors,
+            e => e.Code == "InvalidRoleName");
+
+        var id = await CreateRoleAsync("Ops");
+        var role = await roles.FindByIdAsync(id);
+        await roles.SetRoleNameAsync(role!, name);
+        Assert.Contains((await roles.UpdateAsync(role!)).Errors, e => e.Code == "InvalidRoleName");
 
         var stats = await Store.Maintenance.SendAsync(new GetCollectionStatisticsOperation());
-        Assert.False(stats.Collections.ContainsKey(Store.Conventions.GetCollectionName(typeof(TestRole))));
+        Assert.Equal(1, stats.Collections[Store.Conventions.GetCollectionName(typeof(TestRole))]);
     }
 }

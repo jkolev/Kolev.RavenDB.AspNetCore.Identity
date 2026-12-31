@@ -9,9 +9,10 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Stores;
 
 /// <summary><see cref="RavenUserStore{TUser}"/> plus role membership, for apps that use <typeparamref name="TRole"/>.</summary>
 /// <remarks>
-/// <see cref="RavenIdentityUser.Roles"/> holds each role's lowercased normalized name
-/// (<see cref="Conventions.RoleMembershipKeyFor"/>). Changes are saved when <see cref="UserManager{TUser}"/> calls
-/// <see cref="RavenUserStore{TUser}.UpdateAsync"/>.
+/// <see cref="RavenIdentityUser.Roles"/> holds role document IDs. Roles are found by name through their
+/// <c>roles/</c> reservation, and an ID is only counted while its role document exists. Because a new role never
+/// reuses a deleted role's ID, an ID left on a user after its role is deleted grants nothing. Changes are saved
+/// when <see cref="UserManager{TUser}"/> calls <see cref="RavenUserStore{TUser}.UpdateAsync"/>.
 /// </remarks>
 public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStore<TUser>
     where TUser : RavenIdentityUser, new()
@@ -31,35 +32,35 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
-        var role = await LoadRoleAsync(normalizedRoleName, cancellationToken);
-        if (role == null)
-        {
-            throw new InvalidOperationException($"Role {normalizedRoleName} does not exist.");
-        }
+        var role = await FindRoleAsync(normalizedRoleName, cancellationToken)
+                   ?? throw new InvalidOperationException($"Role {normalizedRoleName} does not exist.");
 
-        var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
         var roles = user.GetRolesList();
-        if (!roles.Contains(key, StringComparer.OrdinalIgnoreCase))
+        if (!roles.Contains(role.Id!, StringComparer.OrdinalIgnoreCase))
         {
-            roles.Add(key);
+            roles.Add(role.Id!);
         }
     }
 
-    public virtual Task RemoveFromRoleAsync(TUser user, string normalizedRoleName,
+    /// <inheritdoc />
+    /// <remarks>Does nothing if the role doesn't exist, like the EF Core store.</remarks>
+    public virtual async Task RemoveFromRoleAsync(TUser user, string normalizedRoleName,
         CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
-        var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
-        user.GetRolesList().RemoveAll(r => string.Equals(r, key, StringComparison.OrdinalIgnoreCase));
-        return Task.CompletedTask;
+        var role = await FindRoleAsync(normalizedRoleName, cancellationToken);
+        if (role != null)
+        {
+            user.GetRolesList().RemoveAll(r => string.Equals(r, role.Id, StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     /// <inheritdoc />
     /// <remarks>
     /// Returns display names (<see cref="RavenIdentityRole.Name"/>), which role claims and
-    /// <c>[Authorize(Roles = ...)]</c> compare exactly. Roles whose document no longer exists are skipped.
+    /// <c>[Authorize(Roles = ...)]</c> compare exactly. IDs whose role no longer exists are skipped.
     /// </remarks>
     public virtual async Task<IList<string>> GetRolesAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -69,8 +70,7 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
             return new List<string>();
         }
 
-        var store = Session.Advanced.DocumentStore;
-        var ids = user.Roles.Select(r => Conventions.RoleIdFor<TRole>(r, store)).Distinct().ToArray();
+        var ids = user.Roles.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var roles = await Session.LoadAsync<TRole>(ids, cancellationToken);
 
         return ids
@@ -81,16 +81,15 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
     }
 
     /// <inheritdoc />
-    /// <remarks>False for a role whose document no longer exists, matching <see cref="GetRolesAsync"/>.</remarks>
+    /// <remarks>False if no role has that name.</remarks>
     public virtual async Task<bool> IsInRoleAsync(TUser user, string normalizedRoleName,
         CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
-        var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
-        return user.Roles.Contains(key, StringComparer.OrdinalIgnoreCase) &&
-               await LoadRoleAsync(normalizedRoleName, cancellationToken) != null;
+        var role = await FindRoleAsync(normalizedRoleName, cancellationToken);
+        return role != null && user.Roles.Contains(role.Id!, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <inheritdoc />
@@ -104,14 +103,24 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
-        var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
+        var role = await FindRoleAsync(normalizedRoleName, cancellationToken);
+        if (role == null)
+        {
+            return new List<TUser>();
+        }
+
+        var roleId = role.Id!;
         var candidates = await Session.Query<TUser>()
-            .Where(u => u.Roles.Any(r => r == key))
+            .Where(u => u.Roles.Any(r => r == roleId))
             .ToListAsync(cancellationToken);
-        return candidates.Where(u => u.Roles.Contains(key, StringComparer.OrdinalIgnoreCase)).ToList();
+        return candidates.Where(u => u.Roles.Contains(roleId, StringComparer.OrdinalIgnoreCase)).ToList();
     }
 
-    private async Task<TRole?> LoadRoleAsync(string normalizedRoleName, CancellationToken cancellationToken) =>
-        await Session.LoadIfExistsAsync<TRole>(
-            Conventions.RoleIdFor<TRole>(normalizedRoleName, Session.Advanced.DocumentStore), cancellationToken);
+    /// <summary>Finds a role by name through its reservation, without recording a missing ID in the session.</summary>
+    private async Task<TRole?> FindRoleAsync(string normalizedRoleName, CancellationToken cancellationToken)
+    {
+        var roleId = await RoleLookup.FindRoleIdAsync(Session.Advanced.DocumentStore, DatabaseName,
+            normalizedRoleName, cancellationToken);
+        return roleId == null ? null : await Session.LoadIfExistsAsync<TRole>(roleId, cancellationToken);
+    }
 }

@@ -89,7 +89,7 @@ public abstract class RavenIdentityUser
     public string? TwoFactorAuthenticatorKey { get; set; }
 
     /// <summary>
-    /// The roles of the user. To modify the user's roles, use <see cref="UserManager{TUser}.AddToRoleAsync(TUser, string)"/> and <see cref="UserManager{TUser}.RemoveFromRolesAsync(TUser, IEnumerable{string})"/>.
+    /// The IDs of the user's roles. To modify them, use <see cref="UserManager{TUser}.AddToRoleAsync(TUser, string)"/> and <see cref="UserManager{TUser}.RemoveFromRolesAsync(TUser, IEnumerable{string})"/>.
     /// </summary>
     public virtual IReadOnlyList<string> Roles
     {

@@ -1,3 +1,4 @@
+using Raven.Client.Documents.Operations.CompareExchange;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Kolev.RavenDB.AspNetCore.Identity.Infrastructure;
@@ -21,6 +22,13 @@ public class RoleStoreTests : IdentityTestBase
         return role.Id!;
     }
 
+    private async Task<string?> RoleNameReservationFor(string name)
+    {
+        var result = await Store.Operations.SendAsync(
+            new GetCompareExchangeValueOperation<string>(Conventions.RoleNameCompareExchangeKeyFor(name)));
+        return result?.Value;
+    }
+
     private async Task<TestRole?> LoadRole(string id)
     {
         using var session = Store.OpenAsyncSession();
@@ -28,11 +36,13 @@ public class RoleStoreTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task Create_StoresRoleUnderNameDerivedId_AndFindsItByNameAndId()
+    public async Task Create_StoresRoleWithGeneratedIdAndNameReservation_AndFindsItByNameAndId()
     {
         var id = await CreateRoleAsync("Admin");
 
-        Assert.Equal(Conventions.RoleIdFor<TestRole>("ADMIN", Store), id);
+        Assert.StartsWith(Conventions.CollectionNameWithSeparator<TestRole>(Store), id);
+        Assert.NotEqual(Conventions.CollectionNameWithSeparator<TestRole>(Store) + "admin", id);
+        Assert.Equal(id, await RoleNameReservationFor("ADMIN"));
 
         await using var scope = NewScope();
         var roles = Roles(scope);
@@ -93,19 +103,63 @@ public class RoleStoreTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task Update_Rename_ReturnsRoleRenameNotSupported()
+    public async Task Update_Rename_MovesTheReservationAndKeepsMembers()
     {
         var id = await CreateRoleAsync("Admin");
+        var userId = await CreateUserAsync("alice@example.com");
+        await using (var scope = NewScope())
+        {
+            var users = Users(scope);
+            Assert.True((await users.AddToRoleAsync((await users.FindByIdAsync(userId))!, "Admin")).Succeeded);
+        }
 
+        await using (var scope = NewScope())
+        {
+            var roles = Roles(scope);
+            var role = await roles.FindByIdAsync(id);
+            await roles.SetRoleNameAsync(role!, "Administrator");
+            var result = await roles.UpdateAsync(role!);
+            Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
+        }
+
+        Assert.Equal("Administrator", (await LoadRole(id))!.Name);
+        Assert.Equal(id, await RoleNameReservationFor("ADMINISTRATOR"));
+        Assert.Null(await RoleNameReservationFor("ADMIN"));
+
+        await using (var scope = NewScope())
+        {
+            var roles = Roles(scope);
+            Assert.Null(await roles.FindByNameAsync("ADMIN"));
+            Assert.Equal(id, (await roles.FindByNameAsync("ADMINISTRATOR"))?.Id);
+
+            var users = Users(scope);
+            var user = await users.FindByIdAsync(userId);
+            Assert.Equal(["Administrator"], await users.GetRolesAsync(user!));
+            Assert.True(await users.IsInRoleAsync(user!, "ADMINISTRATOR"));
+            Assert.False(await users.IsInRoleAsync(user!, "ADMIN"));
+        }
+
+        // The old name is free again.
+        Assert.NotEqual(id, await CreateRoleAsync("Admin"));
+    }
+
+    [Fact]
+    public async Task Update_RenameToTakenName_ReturnsDuplicateRoleNameAtTheStore()
+    {
+        var adminId = await CreateRoleAsync("Admin");
+        await CreateRoleAsync("Editor");
+
+        // Straight to the store, past RoleValidator, as if the name was taken after validation.
         await using var scope = NewScope();
-        var roles = Roles(scope);
-        var role = await roles.FindByIdAsync(id);
-        await roles.SetRoleNameAsync(role!, "Administrator");
-        var result = await roles.UpdateAsync(role!);
+        var store = scope.ServiceProvider.GetRequiredService<IRoleStore<TestRole>>();
+        var admin = await store.FindByIdAsync(adminId, CancellationToken.None);
+        admin!.Name = "Editor";
+        admin.NormalizedName = "EDITOR";
+        var result = await store.UpdateAsync(admin, CancellationToken.None);
 
-        Assert.False(result.Succeeded);
-        Assert.Contains(result.Errors, e => e.Code == RavenRoleStore<TestRole, TestUser>.RoleRenameNotSupportedCode);
-        Assert.Equal("Admin", (await LoadRole(id))!.Name);
+        Assert.Contains(result.Errors, e => e.Code == "DuplicateRoleName");
+        Assert.Equal("Admin", (await LoadRole(adminId))!.Name);
+        Assert.Equal(adminId, await RoleNameReservationFor("ADMIN"));
     }
 
     [Fact]
@@ -137,7 +191,7 @@ public class RoleStoreTests : IdentityTestBase
     [Fact]
     public async Task AddToRole_SavesMembership_AndRoleQueriesSeeIt()
     {
-        await CreateRoleAsync("Admin");
+        var roleId = await CreateRoleAsync("Admin");
         var userId = await CreateUserAsync("alice@example.com");
 
         await using (var scope = NewScope())
@@ -147,7 +201,7 @@ public class RoleStoreTests : IdentityTestBase
             Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
         }
 
-        Assert.Equal(["admin"], (await LoadFresh(userId))!.Roles);
+        Assert.Equal([roleId], (await LoadFresh(userId))!.Roles);
 
         await using (var scope = NewScope())
         {
@@ -183,7 +237,7 @@ public class RoleStoreTests : IdentityTestBase
     public async Task RemoveFromRole_RemovesMembership()
     {
         await CreateRoleAsync("Admin");
-        await CreateRoleAsync("Editor");
+        var editorId = await CreateRoleAsync("Editor");
         var userId = await CreateUserAsync("alice@example.com");
 
         await using (var scope = NewScope())
@@ -194,14 +248,14 @@ public class RoleStoreTests : IdentityTestBase
             Assert.True((await users.RemoveFromRoleAsync(user!, "ADMIN")).Succeeded);
         }
 
-        Assert.Equal(["editor"], (await LoadFresh(userId))!.Roles);
+        Assert.Equal([editorId], (await LoadFresh(userId))!.Roles);
     }
 
     [Fact]
     public async Task DeleteRole_RemovesItFromUsers_SoRecreatingItRestoresNoMembership()
     {
         var roleId = await CreateRoleAsync("Admin");
-        await CreateRoleAsync("Editor");
+        var editorId = await CreateRoleAsync("Editor");
         var aliceId = await CreateUserAsync("alice@example.com");
         var bobId = await CreateUserAsync("bob@example.com");
 
@@ -220,7 +274,7 @@ public class RoleStoreTests : IdentityTestBase
             Assert.Null(await roles.FindByIdAsync(roleId));
         }
 
-        Assert.Equal(["editor"], (await LoadFresh(aliceId))!.Roles);
+        Assert.Equal([editorId], (await LoadFresh(aliceId))!.Roles);
         Assert.Empty((await LoadFresh(bobId))!.Roles);
 
         await CreateRoleAsync("Admin");

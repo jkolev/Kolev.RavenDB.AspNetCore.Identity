@@ -80,8 +80,10 @@ See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete 
 | User name | `usernames/{username-lowercase}` |
 | External login | `logins/{sha256 of provider and key}` |
 | Concurrency stamp | `userstamps/{user-id-lowercase}` |
+| Role name | `roles/{normalized-role-name-lowercase}` |
+| Role concurrency stamp | `rolestamps/{role-id-lowercase}` |
 
-Each reservation's value is the owning user's ID; a `userstamps/` value is the user's current `ConcurrencyStamp`. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
+Each reservation's value is the owning user's or role's ID; a `userstamps/` or `rolestamps/` value is the current `ConcurrencyStamp`. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
 
 - **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written. A user without an email address gets no email reservation. If you set the user's `Id` before creating it and that ID is taken, the result is `DuplicateUserId`.
 - **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
@@ -89,7 +91,7 @@ Each reservation's value is the owning user's ID; a `userstamps/` value is the u
 
 Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and the `userstamps/` value cover what the guards would protect: the transaction only commits if that value hasn't changed since it was read, so of two updates based on the same copy, the second fails with `ConcurrencyFailure`. Users saved before `userstamps/` values existed get one on their next update. Writes made through a regular session aren't checked against it, so a later update through the store, based on a copy loaded before that write, can overwrite it.
 
-If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/` and `userstamps/` values too. Otherwise that email, user name and those logins stay blocked.
+If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/` and `userstamps/` values too. Otherwise that email, user name and those logins stay blocked. The same goes for roles and their `roles/` and `rolestamps/` values, or call `RoleManager.DeleteAsync` with the deleted role to release them.
 
 ## Roles
 
@@ -103,10 +105,11 @@ builder.Services.AddIdentityCore<ApplicationUser>(options => options.User.Requir
     .AddDefaultTokenProviders();
 ```
 
-- **Role IDs come from the name:** the role `Admin` is stored as `RavenIdentityRoles/admin` (your role type's collection, then the lowercased name). Names are unique without an extra reservation, and `FindByNameAsync` is a direct load. Because of that, a role can't be renamed: an update that changes the normalized name fails with `RoleRenameNotSupported`. Changing only the case of the display name is fine. Names ending in `/` or `|` are rejected with `InvalidRoleName`, because RavenDB treats those endings as a request to generate the ID.
-- **Membership lives on the user:** `RavenIdentityUser.Roles` holds lowercased role names, such as `admin`, and is saved with the user. `GetRolesAsync` returns the roles' display names, which role claims and `[Authorize(Roles = "Admin")]` compare exactly. `AddToRoleAsync` throws `InvalidOperationException` if the role doesn't exist.
-- **Concurrency:** role create, update and delete are conditional on the document's change vector. A duplicate name returns `DuplicateRoleName` and a stale copy returns `ConcurrencyFailure`.
-- **Deleting a role** also removes it from every user, so recreating a role with the same name doesn't give old members their access back. That step runs after the role is deleted and waits up to `MembershipCleanupStaleTimeout` (30 seconds) for the users index; if it times out, the delete throws with the role already gone. Calling `DeleteAsync` again runs the cleanup again and returns `Success`. Until then, `IsInRoleAsync` and `GetRolesAsync` ignore the leftover entries, because the role no longer exists.
+- **Role IDs are generated** by your RavenDB conventions, like user IDs (`RavenIdentityRoles/1-A` with the defaults). The name is kept unique by a `roles/` reservation whose value is the role's ID, so `FindByNameAsync` reads that reservation and then loads the role.
+- **Roles can be renamed:** `RoleManager.SetRoleNameAsync` followed by `UpdateAsync` moves the `roles/` reservation in the same transaction as the role, and members keep the role because membership refers to its ID. Names ending in `/` or `|` are rejected with `InvalidRoleName`, because RavenDB doesn't accept compare/exchange keys with those endings in a cluster-wide transaction.
+- **Membership lives on the user:** `RavenIdentityUser.Roles` holds role IDs and is saved with the user. `GetRolesAsync` loads those roles and returns their display names, which role claims and `[Authorize(Roles = "Admin")]` compare exactly. `AddToRoleAsync` throws `InvalidOperationException` if the role doesn't exist.
+- **Concurrency:** role create, update and delete run in cluster-wide transactions conditional on the `rolestamps/` value. A duplicate name returns `DuplicateRoleName` and a stale copy returns `ConcurrencyFailure`.
+- **Deleting a role** removes the role, its `roles/` reservation and its `rolestamps/` value together. Because a new role always gets a new ID, a user that still lists the deleted role's ID never matches a role created later with the same name, so old members don't get their access back. After the delete, the store also removes the ID from users with a patch query that waits up to `MembershipCleanupStaleTimeout` (30 seconds) for the index. That step is only tidying: if it fails, the failure is logged as a warning and the delete still returns `Success`. Calling `DeleteAsync` on a role that's already gone releases any leftover reservation and runs the cleanup again.
 
 With `AddRavenDbIdentityStores<TUser>()` alone, users have no roles and `UserManager.SupportsUserRole` is `false`.
 
@@ -127,9 +130,11 @@ Users saved by earlier, hand-copied versions of this store keep working:
 - Claims saved as serialized `System.Security.Claims.Claim` objects load into the new `RavenIdentityUserClaim` type.
 - A reservation with an empty value, left behind by an interrupted create in the old implementation, is treated as free: `FindByEmailAsync` returns no user, and the next create or update that needs that email, user name or login takes it over.
 
+Role data saved by earlier builds of this store is **not** read. Those builds gave roles IDs derived from their names (`RavenIdentityRoles/admin`) with no `roles/` reservation, and `RavenIdentityUser.Roles` held lowercased role names. Those roles aren't found by name, and those memberships don't match any role. To migrate, run a one-off script with the app stopped: for each old role, create it again through `RoleManager.CreateAsync`, which gives it a new ID and reservation; replace the old name in every user's `Roles` with the new role's ID; then delete the old role document.
+
 ## Limitations
 
-- **Roles:** roles can't be renamed (see [Roles](#roles)), and role claims (`IRoleClaimStore`) and `IQueryableRoleStore` aren't implemented.
+- **Roles:** role claims (`IRoleClaimStore`) and `IQueryableRoleStore` aren't implemented.
 - `GetUsersInRoleAsync` uses an index, so very recent changes may be missing.
 - **Two-factor authentication:** authenticator keys and recovery codes (`IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`) aren't implemented.
 - **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
