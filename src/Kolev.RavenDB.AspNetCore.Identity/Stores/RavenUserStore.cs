@@ -72,28 +72,65 @@ public class RavenUserStore<TUser> :
         return Task.CompletedTask;
     }
 
+    /// <summary>The error code returned when creating a user whose preset ID is already taken.</summary>
+    public const string DuplicateUserIdCode = "DuplicateUserId";
+
     /// <inheritdoc />
-    /// <remarks>Saves the user and its email, user name and login reservations in one cluster-wide transaction.</remarks>
+    /// <remarks>
+    /// Saves the user and its email, user name and login reservations in one cluster-wide transaction. A user
+    /// without an email address gets no email reservation. If <see cref="RavenIdentityUser.Id"/> is already set,
+    /// it is used as the document ID and must not belong to an existing document.
+    /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TUser user, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
 
-        if (string.IsNullOrWhiteSpace(user.Email))
+        var email = string.IsNullOrWhiteSpace(user.Email) ? (NormalizedEmail?)null : new NormalizedEmail(user.Email);
+        var userName = string.IsNullOrWhiteSpace(user.UserName) ? user.Email : user.UserName.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(userName))
         {
-            throw new ArgumentException("The user's email address can't be null or empty.", nameof(user));
+            throw new ArgumentException("The user needs a user name or an email address.", nameof(user));
+        }
+
+        var presetId = string.IsNullOrWhiteSpace(user.Id) ? null : user.Id;
+        var emailKey = email is { } normalized ? Conventions.CompareExchangeKeyFor(normalized.Value) : null;
+        var userNameKey = Conventions.UserNameCompareExchangeKeyFor(userName);
+        var loginKeys = LoginKeysFor(user);
+
+        var candidates = new List<(string Key, IdentityError Error)>();
+        if (emailKey != null)
+        {
+            candidates.Add((emailKey, ErrorDescriber.DuplicateEmail(email!.Value.Value)));
+        }
+
+        candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(userName)));
+        candidates.AddRange(loginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
+
+        using var writeSession = OpenClusterWideSession();
+
+        // Atomic guards are off, so storing over an existing document would silently replace it.
+        if (presetId != null && await writeSession.LoadAsync<TUser>(presetId, cancellationToken) != null)
+        {
+            return IdentityResult.Failed(DuplicateUserId(presetId));
+        }
+
+        // Fail early on values another user holds, and claim empty placeholders left by the old 3-step create.
+        var existing = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValuesAsync<string>(candidates.Select(c => c.Key).ToArray(), cancellationToken);
+        foreach (var (key, error) in candidates)
+        {
+            if (existing.TryGetValue(key, out var reservation) && reservation != null &&
+                !string.IsNullOrEmpty(reservation.Value))
+            {
+                return IdentityResult.Failed(error);
+            }
         }
 
         var previousUserName = user.UserName;
         var previousConcurrencyStamp = user.ConcurrencyStamp;
-
-        var email = new NormalizedEmail(user.Email);
-        user.UserName = string.IsNullOrWhiteSpace(user.UserName) ? user.Email : user.UserName.ToLowerInvariant();
+        user.UserName = userName;
         user.ConcurrencyStamp = Guid.NewGuid().ToString();
 
-        var emailKey = Conventions.CompareExchangeKeyFor(email.Value);
-        var userNameKey = Conventions.UserNameCompareExchangeKeyFor(user.UserName);
-
-        using var writeSession = OpenClusterWideSession();
         await writeSession.StoreAsync(user, cancellationToken);
 
         if (string.IsNullOrWhiteSpace(user.Id))
@@ -101,16 +138,21 @@ public class RavenUserStore<TUser> :
             throw new InvalidOperationException("User ID was not assigned by RavenDB on store.");
         }
 
-        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
-        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
+        foreach (var (key, _) in candidates)
+        {
+            if (existing.TryGetValue(key, out var placeholder) && placeholder != null)
+            {
+                // Conditional on the placeholder's index, like a create is conditional on the key not existing.
+                placeholder.Value = user.Id;
+            }
+            else
+            {
+                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, user.Id);
+            }
+        }
+
         writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
             Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id), user.ConcurrencyStamp);
-
-        var loginKeys = LoginKeysFor(user);
-        foreach (var loginKey in loginKeys)
-        {
-            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(loginKey, user.Id);
-        }
 
         try
         {
@@ -119,8 +161,7 @@ public class RavenUserStore<TUser> :
         catch (Exception e)
         {
             // The transaction is atomic, so nothing was saved; undo the in-memory changes.
-            var attemptedUserName = user.UserName;
-            user.Id = null;
+            user.Id = presetId;
             user.UserName = previousUserName;
             user.ConcurrencyStamp = previousConcurrencyStamp;
 
@@ -129,31 +170,33 @@ public class RavenUserStore<TUser> :
                 throw;
             }
 
-            _logger.LogInformation(e, "Email {Email} or user name {UserName} is already reserved", email.Value,
-                attemptedUserName);
-            return await DescribeReservationConflictAsync(null, cancellationToken,
-                new[]
-                    {
-                        (emailKey, ErrorDescriber.DuplicateEmail(email.Value)),
-                        (userNameKey, ErrorDescriber.DuplicateUserName(attemptedUserName))
-                    }
-                    .Concat(loginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())))
-                    .ToArray());
+            _logger.LogInformation(e, "Email {Email}, user name {UserName}, a login or user ID {UserId} is already taken",
+                email?.Value, userName, presetId);
+            var result = await DescribeReservationConflictAsync(null, cancellationToken, candidates.ToArray());
+
+            // Nothing visible conflicts: another create took the preset ID first.
+            return presetId != null && result.Errors.Any(x => x.Code == nameof(IdentityErrorDescriber.ConcurrencyFailure))
+                ? IdentityResult.Failed(DuplicateUserId(presetId))
+                : result;
         }
 
         return IdentityResult.Success;
     }
 
+    private static IdentityError DuplicateUserId(string id) => new()
+    {
+        Code = DuplicateUserIdCode,
+        Description = $"A user with ID '{id}' already exists."
+    };
+
     /// <inheritdoc />
-    /// <remarks>Returns ConcurrencyFailure if the user was changed since it was loaded.</remarks>
+    /// <remarks>
+    /// Returns ConcurrencyFailure if the user was changed since it was loaded. Clearing the email address releases
+    /// its reservation.
+    /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TUser user, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
-
-        if (string.IsNullOrWhiteSpace(user.Email))
-        {
-            throw new ArgumentException("The user's email address can't be null or empty.", nameof(user));
-        }
 
         if (string.IsNullOrWhiteSpace(user.UserName))
         {
@@ -188,10 +231,10 @@ public class RavenUserStore<TUser> :
         var previousUserName = user.UserName;
 
         var oldEmail = string.IsNullOrWhiteSpace(stored.Email) ? (NormalizedEmail?)null : new NormalizedEmail(stored.Email);
-        var newEmail = new NormalizedEmail(user.Email);
+        var newEmail = string.IsNullOrWhiteSpace(user.Email) ? (NormalizedEmail?)null : new NormalizedEmail(user.Email);
         var emailChanged = oldEmail != newEmail;
 
-        if (emailChanged && oldEmail is { } previousEmail &&
+        if (emailChanged && oldEmail is { } previousEmail && newEmail != null &&
             string.Equals(user.UserName, previousEmail.Value, StringComparison.OrdinalIgnoreCase))
         {
             // The user name follows the email.
@@ -207,21 +250,29 @@ public class RavenUserStore<TUser> :
             .ToList();
         writeSession.Advanced.Evict(stored);
 
-        var emailKey = Conventions.CompareExchangeKeyFor(newEmail.Value);
+        var emailKey = newEmail is { } current ? Conventions.CompareExchangeKeyFor(current.Value) : null;
         var userNameKey = Conventions.UserNameCompareExchangeKeyFor(user.UserName);
 
         if (emailChanged)
         {
-            var emailReservation = await writeSession.Advanced.ClusterTransaction
-                .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
-            if (emailReservation == null)
+            if (emailKey != null)
             {
-                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
-            }
-            else if (emailReservation.Value != user.Id)
-            {
-                user.UserName = previousUserName;
-                return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail.Value));
+                var emailReservation = await writeSession.Advanced.ClusterTransaction
+                    .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
+                if (emailReservation == null)
+                {
+                    writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
+                }
+                else if (string.IsNullOrEmpty(emailReservation.Value))
+                {
+                    // A placeholder left by the old 3-step create: claim it, conditional on its index.
+                    emailReservation.Value = user.Id;
+                }
+                else if (emailReservation.Value != user.Id)
+                {
+                    user.UserName = previousUserName;
+                    return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail!.Value.Value));
+                }
             }
 
             if (oldEmail is { } old)
@@ -237,6 +288,10 @@ public class RavenUserStore<TUser> :
         if (userNameReservation == null)
         {
             writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
+        }
+        else if (string.IsNullOrEmpty(userNameReservation.Value))
+        {
+            userNameReservation.Value = user.Id;
         }
         else if (userNameReservation.Value != user.Id)
         {
@@ -275,6 +330,10 @@ public class RavenUserStore<TUser> :
                 if (loginReservation == null)
                 {
                     writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(loginKey, user.Id);
+                }
+                else if (string.IsNullOrEmpty(loginReservation.Value))
+                {
+                    loginReservation.Value = user.Id;
                 }
                 else if (loginReservation.Value != user.Id)
                 {
@@ -337,9 +396,9 @@ public class RavenUserStore<TUser> :
             _logger.LogInformation(e, "Concurrency conflict updating user {UserId}", user.Id);
 
             var candidates = new List<(string, IdentityError)>();
-            if (emailChanged)
+            if (emailChanged && emailKey != null)
             {
-                candidates.Add((emailKey, ErrorDescriber.DuplicateEmail(newEmail.Value)));
+                candidates.Add((emailKey, ErrorDescriber.DuplicateEmail(newEmail!.Value.Value)));
             }
 
             if (userNameChanged)
@@ -524,7 +583,8 @@ public class RavenUserStore<TUser> :
     public virtual Task SetEmailAsync(TUser user, string? email, CancellationToken cancellationToken)
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
-        user.Email = email ?? throw new ArgumentNullException(nameof(email));
+        // Null clears the email address; the model stores that as an empty string.
+        user.Email = email ?? string.Empty;
         return Task.CompletedTask;
     }
 
@@ -834,7 +894,8 @@ public class RavenUserStore<TUser> :
         {
             var reservation = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
                 token: cancellationToken);
-            if (reservation != null && reservation.Value != userId)
+            // An empty value is a placeholder, which nobody owns.
+            if (reservation != null && !string.IsNullOrEmpty(reservation.Value) && reservation.Value != userId)
             {
                 return IdentityResult.Failed(error);
             }

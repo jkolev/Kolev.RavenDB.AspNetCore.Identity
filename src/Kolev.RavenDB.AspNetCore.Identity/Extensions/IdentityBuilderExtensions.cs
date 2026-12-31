@@ -31,7 +31,9 @@ public static class IdentityBuilderExtensions
 
         builder.Services.Configure<RavenDbIdentityOptions>(opts =>
         {
+#pragma warning disable CS0618 // Kept so existing configuration still binds.
             opts.UseStaticIndexes = options.UseStaticIndexes;
+#pragma warning restore CS0618
         });
 
         builder.Services.AddScoped<IUserStore<TUser>, RavenUserStore<TUser>>();
@@ -58,7 +60,9 @@ public static class IdentityBuilderExtensions
 
         builder.Services.Configure<RavenDbIdentityOptions>(opts =>
         {
+#pragma warning disable CS0618 // Kept so existing configuration still binds.
             opts.UseStaticIndexes = options.UseStaticIndexes;
+#pragma warning restore CS0618
         });
 
         builder.Services.AddScoped<IUserStore<TUser>, RavenUserStore<TUser>>();
