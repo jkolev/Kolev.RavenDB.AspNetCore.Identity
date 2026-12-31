@@ -1,4 +1,6 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Raven.Client.Documents.Operations.CompareExchange;
+using Raven.Client.Documents.Session;
 using Kolev.RavenDB.AspNetCore.Identity.Stores;
 
 namespace Kolev.RavenDB.AspNetCore.Identity.Tests;
@@ -126,5 +128,42 @@ public class UserStoreCreateEdgeCaseTests : IdentityTestBase
         Assert.Equal(id, await ReservationFor("alice2@example.com"));
         // The user name followed the old email only while they matched; with no email, it stays put.
         Assert.Equal("alice@example.com", (await LoadFresh(id))!.UserName);
+    }
+
+    /// <summary>Throws after the server commits, like a timeout on a save that went through.</summary>
+    private sealed class FailAfterCommitUserStore(IAsyncDocumentSession session)
+        : RavenUserStore<TestUser>(session, NullLogger<RavenUserStore<TestUser>>.Instance)
+    {
+        public bool Fail { get; set; } = true;
+
+        protected override IAsyncDocumentSession OpenClusterWideSession()
+        {
+            var writeSession = base.OpenClusterWideSession();
+            writeSession.Advanced.OnAfterSaveChanges += (_, _) =>
+            {
+                if (Fail)
+                {
+                    throw new TimeoutException("Simulated timeout after commit");
+                }
+            };
+            return writeSession;
+        }
+    }
+
+    [Fact]
+    public async Task Create_FailingAfterCommit_KeepsIdSoARetryReportsDuplicateUserId()
+    {
+        var user = new TestUser { Email = "alice@example.com", UserName = "alice" };
+
+        await using var scope = NewScope();
+        var store = new FailAfterCommitUserStore(RequestSession(scope));
+        await Assert.ThrowsAsync<TimeoutException>(() => store.CreateAsync(user, CancellationToken.None));
+
+        Assert.NotNull(user.Id);
+        Assert.Equal("alice@example.com", (await LoadFresh(user.Id!))!.Email);
+
+        store.Fail = false;
+        var retry = await store.CreateAsync(user, CancellationToken.None);
+        Assert.Contains(retry.Errors, e => e.Code == RavenUserStore<TestUser>.DuplicateUserIdCode);
     }
 }
