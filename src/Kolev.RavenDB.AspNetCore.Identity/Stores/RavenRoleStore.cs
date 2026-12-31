@@ -50,11 +50,21 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     }
 
     /// <inheritdoc />
-    /// <remarks>Sets <see cref="RavenIdentityRole.Id"/> from the normalized name, replacing any value it had.</remarks>
+    /// <remarks>
+    /// Sets <see cref="RavenIdentityRole.Id"/> from the normalized name, replacing any value it had. A name ending in
+    /// <c>/</c> or <c>|</c> returns InvalidRoleName, because RavenDB would generate a different ID for it. If the save
+    /// fails with an exception, the new ID and stamp stay on the role, because the save may have committed; a retry
+    /// then returns DuplicateRoleName if it did.
+    /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var normalizedName = NormalizedNameOf(role);
+
+        if (normalizedName.EndsWith('/') || normalizedName.EndsWith('|'))
+        {
+            return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
+        }
 
         var previousId = role.Id;
         var previousConcurrencyStamp = role.ConcurrencyStamp;
@@ -71,6 +81,7 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
         }
         catch (ConcurrencyException e)
         {
+            // Nothing was saved, so undo the in-memory changes.
             var attemptedId = role.Id;
             role.Id = previousId;
             role.ConcurrencyStamp = previousConcurrencyStamp;
@@ -137,39 +148,50 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     /// <remarks>
     /// Then removes the role from every <typeparamref name="TUser"/> that has it, so recreating a role with the same
     /// name doesn't give those users their membership back. That second step doesn't change the users'
-    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/>.
+    /// <see cref="RavenIdentityUser.ConcurrencyStamp"/>. If it fails (for example, the users index stays stale past
+    /// <see cref="MembershipCleanupStaleTimeout"/>), the exception propagates with the role already deleted; calling
+    /// DeleteAsync again runs the cleanup again and returns Success.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
+        // From the ID, not the caller's instance, whose name may have unsaved changes.
+        var membershipKey = MembershipKeyFor(roleId, role);
 
         using (var writeSession = OpenWriteSession())
         {
             var stored = await writeSession.LoadAsync<TRole>(roleId, cancellationToken);
-            if (stored == null ||
-                !string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal))
+            if (stored != null)
             {
-                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
-            }
+                if (!string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal))
+                {
+                    return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                }
 
-            var changeVector = writeSession.Advanced.GetChangeVectorFor(stored);
-            writeSession.Advanced.Evict(stored);
-            writeSession.Delete(roleId, changeVector);
+                var changeVector = writeSession.Advanced.GetChangeVectorFor(stored);
+                writeSession.Advanced.Evict(stored);
+                writeSession.Delete(roleId, changeVector);
 
-            try
-            {
-                await writeSession.SaveChangesAsync(cancellationToken);
+                try
+                {
+                    await writeSession.SaveChangesAsync(cancellationToken);
+                }
+                catch (ConcurrencyException e)
+                {
+                    _logger.LogInformation(e, "Concurrency conflict deleting role {RoleId}", roleId);
+                    return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                }
             }
-            catch (ConcurrencyException e)
+            else
             {
-                _logger.LogInformation(e, "Concurrency conflict deleting role {RoleId}", roleId);
-                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                // Already deleted, for example by an earlier call whose cleanup below failed.
+                _logger.LogInformation("Role {RoleId} is already deleted; removing it from users again", roleId);
             }
         }
 
         await EvictFromRequestSessionAsync(roleId, cancellationToken);
-        await RemoveRoleFromUsersAsync(NormalizedNameOf(role), cancellationToken);
+        await RemoveRoleFromUsersAsync(membershipKey, cancellationToken);
         return IdentityResult.Success;
     }
 
@@ -212,7 +234,7 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(roleId);
-        return await _session.LoadAsync<TRole>(roleId, cancellationToken);
+        return await _session.LoadIfExistsAsync<TRole>(roleId, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -221,7 +243,7 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
-        return await _session.LoadAsync<TRole>(Conventions.RoleIdFor<TRole>(normalizedRoleName, Store),
+        return await _session.LoadIfExistsAsync<TRole>(Conventions.RoleIdFor<TRole>(normalizedRoleName, Store),
             cancellationToken);
     }
 
@@ -234,7 +256,16 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
     /// <summary>Opens a session for writes on the request session's database.</summary>
     protected virtual IAsyncDocumentSession OpenWriteSession() => Store.OpenAsyncSession(DatabaseName);
 
-    private async Task RemoveRoleFromUsersAsync(string normalizedRoleName, CancellationToken cancellationToken)
+    /// <summary>The membership key for a role: the part of its ID after the collection prefix.</summary>
+    private string MembershipKeyFor(string roleId, TRole role)
+    {
+        var prefix = Conventions.CollectionNameWithSeparator<TRole>(Store);
+        return roleId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && roleId.Length > prefix.Length
+            ? Conventions.RoleMembershipKeyFor(roleId[prefix.Length..])
+            : Conventions.RoleMembershipKeyFor(NormalizedNameOf(role));
+    }
+
+    private async Task RemoveRoleFromUsersAsync(string membershipKey, CancellationToken cancellationToken)
     {
         var collection = Store.Conventions.GetCollectionName(typeof(TUser)).Replace("'", "\\'");
         var query = new IndexQuery
@@ -246,7 +277,7 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
                           u.Roles = u.Roles.filter(r => r !== $role);
                       }
                       """,
-            QueryParameters = new Parameters { ["role"] = Conventions.RoleMembershipKeyFor(normalizedRoleName) }
+            QueryParameters = new Parameters { ["role"] = membershipKey }
         };
 
         // Not allowing stale results, so users added to the role just before the delete are included.

@@ -160,17 +160,14 @@ public class RavenUserStore<TUser> :
         {
             await writeSession.SaveChangesAsync(cancellationToken);
         }
-        catch (Exception e)
+        catch (Exception e) when (IsConcurrencyConflict(e))
         {
-            // The transaction is atomic, so nothing was saved; undo the in-memory changes.
+            // The transaction is atomic and was rejected, so nothing was saved; undo the in-memory changes. Other
+            // exceptions (a timeout, a dropped connection) leave them, because the save may have committed: a
+            // retry with the same instance then returns DuplicateUserId instead of a duplicate-email error.
             user.Id = presetId;
             user.UserName = previousUserName;
             user.ConcurrencyStamp = previousConcurrencyStamp;
-
-            if (!IsConcurrencyConflict(e))
-            {
-                throw;
-            }
 
             _logger.LogInformation(e, "Email {Email}, user name {UserName}, a login or user ID {UserId} is already taken",
                 email?.Value, userName, presetId);
@@ -499,11 +496,13 @@ public class RavenUserStore<TUser> :
             return await _session.LoadAsync<TUser>(reservation.Value, cancellationToken);
         }
 
-        // Legacy users without a reservation; it's created on their next update.
+        // Legacy users without a reservation; it's created on their next update. The index may still list a user
+        // under a name they just changed from, so check the current document's name.
         var userName = normalizedUserName.ToLowerInvariant();
-        return await _session.Query<TUser>()
+        var candidates = await _session.Query<TUser>()
             .Where(u => u.UserName == userName)
-            .FirstOrDefaultAsync(cancellationToken);
+            .ToListAsync(cancellationToken);
+        return candidates.FirstOrDefault(u => string.Equals(u.UserName, userName, StringComparison.OrdinalIgnoreCase));
     }
 
     public virtual Task SetPasswordHashAsync(TUser user, string? passwordHash, CancellationToken cancellationToken)

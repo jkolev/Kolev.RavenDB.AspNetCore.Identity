@@ -80,18 +80,24 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
             .ToList();
     }
 
-    public virtual Task<bool> IsInRoleAsync(TUser user, string normalizedRoleName,
+    /// <inheritdoc />
+    /// <remarks>False for a role whose document no longer exists, matching <see cref="GetRolesAsync"/>.</remarks>
+    public virtual async Task<bool> IsInRoleAsync(TUser user, string normalizedRoleName,
         CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
         var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
-        return Task.FromResult(user.Roles.Contains(key, StringComparer.OrdinalIgnoreCase));
+        return user.Roles.Contains(key, StringComparer.OrdinalIgnoreCase) &&
+               await LoadRoleAsync(normalizedRoleName, cancellationToken) != null;
     }
 
     /// <inheritdoc />
-    /// <remarks>Uses an index, so very recent changes may be missing.</remarks>
+    /// <remarks>
+    /// Uses an index, so very recent additions may be missing. Users the index still lists but who have since left
+    /// the role are filtered out.
+    /// </remarks>
     public virtual async Task<IList<TUser>> GetUsersInRoleAsync(string normalizedRoleName,
         CancellationToken cancellationToken)
     {
@@ -99,12 +105,13 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
         ArgumentException.ThrowIfNullOrWhiteSpace(normalizedRoleName);
 
         var key = Conventions.RoleMembershipKeyFor(normalizedRoleName);
-        return await Session.Query<TUser>()
+        var candidates = await Session.Query<TUser>()
             .Where(u => u.Roles.Any(r => r == key))
             .ToListAsync(cancellationToken);
+        return candidates.Where(u => u.Roles.Contains(key, StringComparer.OrdinalIgnoreCase)).ToList();
     }
 
     private async Task<TRole?> LoadRoleAsync(string normalizedRoleName, CancellationToken cancellationToken) =>
-        await Session.LoadAsync<TRole>(
+        await Session.LoadIfExistsAsync<TRole>(
             Conventions.RoleIdFor<TRole>(normalizedRoleName, Session.Advanced.DocumentStore), cancellationToken);
 }
