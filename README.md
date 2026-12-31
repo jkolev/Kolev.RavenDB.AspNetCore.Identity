@@ -12,7 +12,7 @@ Email addresses, user names and external logins are kept unique across the clust
 ## Features
 
 - `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore` and `IUserClaimStore`.
-- `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
+- `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, `IRoleClaimStore` and `IQueryableRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
 - Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
 - Lookups by email, user name and login read the reservation directly, so they never see a stale index.
 - Optimistic concurrency through `ConcurrencyStamp`: a stale update or delete returns `ConcurrencyFailure`.
@@ -110,6 +110,14 @@ builder.Services.AddIdentityCore<ApplicationUser>(options => options.User.Requir
 - **Membership lives on the user:** `RavenIdentityUser.Roles` holds role IDs and is saved with the user. `GetRolesAsync` loads those roles and returns their display names, which role claims and `[Authorize(Roles = "Admin")]` compare exactly. `AddToRoleAsync` throws `InvalidOperationException` if the role doesn't exist.
 - **Concurrency:** role create, update and delete run in cluster-wide transactions conditional on the `rolestamps/` value. A duplicate name returns `DuplicateRoleName` and a stale copy returns `ConcurrencyFailure`.
 - **Deleting a role** removes the role, its `roles/` reservation and its `rolestamps/` value together. Because a new role always gets a new ID, a user that still lists the deleted role's ID never matches a role created later with the same name, so old members don't get their access back. After the delete, the store also removes the ID from users with a patch query that waits up to `MembershipCleanupStaleTimeout` (30 seconds) for the index. That step is only tidying: if it fails, the failure is logged as a warning and the delete still returns `Success`. Calling `DeleteAsync` on a role that's already gone releases any leftover reservation and runs the cleanup again.
+- **Role claims** are stored on the role document (`RavenIdentityRole.Claims`, type and value only). `RoleManager.AddClaimAsync` and `RemoveClaimAsync` save the role, so they get the same concurrency check as any update, and the sign-in principal of every member includes them. As in EF Core Identity, adding a claim twice stores it twice, and removing a claim removes every claim with the same type and value.
+- **Querying roles:** `RoleManager.Roles` is a RavenDB query on the request session. Enumerate it with the async helpers from `Raven.Client.Documents`, such as `ToListAsync`; calling `ToList()` throws `NotSupportedException` because the session is async. It's served by an auto index, so a role created or deleted moments ago may be missing or still listed. Page with `Skip` and `Take` if you have many roles.
+
+  ```csharp
+  using Raven.Client.Documents;
+
+  var roles = await roleManager.Roles.OrderBy(r => r.Name).ToListAsync();
+  ```
 
 With `AddRavenDbIdentityStores<TUser>()` alone, users have no roles and `UserManager.SupportsUserRole` is `false`.
 
@@ -134,8 +142,7 @@ Role data saved by earlier builds of this store is **not** read. Those builds ga
 
 ## Limitations
 
-- **Roles:** role claims (`IRoleClaimStore`) and `IQueryableRoleStore` aren't implemented.
-- `GetUsersInRoleAsync` uses an index, so very recent changes may be missing.
+- `GetUsersInRoleAsync` and `RoleManager.Roles` use indexes, so very recent changes may be missing.
 - **Two-factor authentication:** authenticator keys and recovery codes (`IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`) aren't implemented.
 - **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
 - `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.

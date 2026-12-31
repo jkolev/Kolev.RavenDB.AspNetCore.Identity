@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Logging;
 using Raven.Client.Documents;
@@ -26,8 +27,12 @@ namespace Kolev.RavenDB.AspNetCore.Identity.Stores;
 /// role document, its name reservation and its <c>rolestamps/</c> value together, so a write based on an outdated
 /// copy fails with ConcurrencyFailure and a taken name fails with DuplicateRoleName.
 /// </para>
+/// <para>
+/// Role claims are stored on the role document and saved by <see cref="UpdateAsync"/>, which
+/// <c>RoleManager.AddClaimAsync</c> and <c>RemoveClaimAsync</c> call for you.
+/// </para>
 /// </remarks>
-public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
+public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleClaimStore<TRole>
     where TRole : RavenIdentityRole, new()
     where TUser : RavenIdentityUser
 {
@@ -318,6 +323,51 @@ public class RavenRoleStore<TRole, TUser> : IRoleStore<TRole>
 
         var roleId = await RoleLookup.FindRoleIdAsync(Store, DatabaseName, normalizedRoleName, cancellationToken);
         return roleId == null ? null : await _session.LoadIfExistsAsync<TRole>(roleId, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// A RavenDB query on the request session, served by an auto index, so a role created or deleted moments ago
+    /// may be missing or still listed. Enumerate it with the async helpers in <c>Raven.Client.Documents</c>, such as
+    /// <c>ToListAsync</c>; synchronous enumeration isn't supported on an async session. The server caps results
+    /// that aren't paged, so page with <c>Skip</c> and <c>Take</c> if you have many roles.
+    /// </remarks>
+    public virtual IQueryable<TRole> Roles
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _session.Query<TRole>();
+        }
+    }
+
+    public virtual Task<IList<Claim>> GetClaimsAsync(TRole role, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNullDisposedCancelled(role, cancellationToken);
+        return Task.FromResult<IList<Claim>>(role.Claims.Select(c => c.ToClaim()).ToList());
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Changes the role in memory; <c>RoleManager.AddClaimAsync</c> then saves it with UpdateAsync.</remarks>
+    public virtual Task AddClaimAsync(TRole role, Claim claim, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNullDisposedCancelled(role, cancellationToken);
+        ArgumentNullException.ThrowIfNull(claim);
+        role.Claims.Add(RavenIdentityRoleClaim.FromClaim(claim));
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Removes every claim with the same type and value. Changes the role in memory;
+    /// <c>RoleManager.RemoveClaimAsync</c> then saves it with UpdateAsync.
+    /// </remarks>
+    public virtual Task RemoveClaimAsync(TRole role, Claim claim, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNullDisposedCancelled(role, cancellationToken);
+        ArgumentNullException.ThrowIfNull(claim);
+        role.Claims.RemoveAll(c => c.Matches(claim));
+        return Task.CompletedTask;
     }
 
     private IDocumentStore Store => _session.Advanced.DocumentStore;
