@@ -247,9 +247,7 @@ public class RavenUserStore<TUser> :
         var userNameChanged = !string.Equals(oldUserName, user.UserName, StringComparison.OrdinalIgnoreCase);
 
         // Save the caller's instance instead, keeping the stored metadata (such as @expires or custom keys).
-        var storedMetadata = writeSession.Advanced.GetMetadataFor(stored)
-            .Where(m => !ServerManagedMetadataKeys.Contains(m.Key))
-            .ToList();
+        var storedMetadata = DocumentMetadata.Capture(writeSession, stored);
         writeSession.Advanced.Evict(stored);
 
         var emailKey = newEmail is { } current ? Conventions.CompareExchangeKeyFor(current.Value) : null;
@@ -361,14 +359,7 @@ public class RavenUserStore<TUser> :
         user.ConcurrencyStamp = Guid.NewGuid().ToString();
         await writeSession.StoreAsync(user, user.Id, cancellationToken);
 
-        var metadata = writeSession.Advanced.GetMetadataFor(user);
-        foreach (var (key, value) in storedMetadata)
-        {
-            if (!metadata.ContainsKey(key))
-            {
-                metadata[key] = value;
-            }
-        }
+        DocumentMetadata.Restore(writeSession, user, storedMetadata);
 
         if (stampReservation == null)
         {
@@ -795,20 +786,6 @@ public class RavenUserStore<TUser> :
             TransactionMode = TransactionMode.ClusterWide,
             DisableAtomicDocumentWritesInClusterWideTransaction = true
         });
-
-    /// <summary>Metadata the client or server sets on every save; everything else is carried over on update.</summary>
-    private static readonly HashSet<string> ServerManagedMetadataKeys = new(StringComparer.OrdinalIgnoreCase)
-    {
-        Raven.Client.Constants.Documents.Metadata.Id,
-        Raven.Client.Constants.Documents.Metadata.ChangeVector,
-        Raven.Client.Constants.Documents.Metadata.LastModified,
-        Raven.Client.Constants.Documents.Metadata.Flags,
-        Raven.Client.Constants.Documents.Metadata.Collection,
-        Raven.Client.Constants.Documents.Metadata.RavenClrType,
-        Raven.Client.Constants.Documents.Metadata.Attachments,
-        Raven.Client.Constants.Documents.Metadata.Counters,
-        Raven.Client.Constants.Documents.Metadata.TimeSeries
-    };
 
     /// <summary>Evicts whichever instance the request session tracks for <paramref name="userId"/>.</summary>
     /// <remarks>The tracked instance may not be the caller's, so it is looked up by ID (no server request).</remarks>
