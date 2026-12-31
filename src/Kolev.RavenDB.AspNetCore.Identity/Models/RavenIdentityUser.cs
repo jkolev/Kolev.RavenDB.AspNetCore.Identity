@@ -79,12 +79,13 @@ public abstract class RavenIdentityUser
     public virtual DateTimeOffset? LockoutEnd { get; set; }
 
     /// <summary>
-    /// Whether 2-factor authentication is enabled.
+    /// Whether two-factor authentication is enabled. Change it with <see cref="UserManager{TUser}.SetTwoFactorEnabledAsync"/>.
     /// </summary>
     public virtual bool TwoFactorEnabled { get; set; }
 
     /// <summary>
-    /// The two-factor authenticator key.
+    /// The authenticator app's shared key. Set it with <see cref="UserManager{TUser}.ResetAuthenticatorKeyAsync"/>.
+    /// It's stored in plain text, because verifying a code needs it.
     /// </summary>
     public string? TwoFactorAuthenticatorKey { get; set; }
 
@@ -106,7 +107,8 @@ public abstract class RavenIdentityUser
     public virtual List<UserLoginInfo> Logins { get; private set; } = new List<UserLoginInfo>();
 
     /// <summary>
-    /// The list of two factor authentication recovery codes.
+    /// The unused two-factor recovery codes, in plain text as in EF Core Identity. Generate them with
+    /// <see cref="UserManager{TUser}.GenerateNewTwoFactorRecoveryCodesAsync"/>; each is removed when redeemed.
     /// </summary>
     public virtual List<string> TwoFactorRecoveryCodes { get; set; } = new List<string>();
 

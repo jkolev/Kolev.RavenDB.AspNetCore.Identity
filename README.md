@@ -7,11 +7,11 @@ ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManage
 
 Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
 
-> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login, claims and role flows. Two-factor authentication is not implemented yet; see [Limitations](#limitations).
+> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login, claims, role and two-factor authentication flows. Authentication tokens aren't implemented yet; see [Limitations](#limitations).
 
 ## Features
 
-- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore` and `IUserClaimStore`.
+- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore` and `IUserTwoFactorRecoveryCodeStore`.
 - `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, `IRoleClaimStore` and `IQueryableRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
 - Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
 - Lookups by email, user name and login read the reservation directly, so they never see a stale index.
@@ -121,6 +121,18 @@ builder.Services.AddIdentityCore<ApplicationUser>(options => options.User.Requir
 
 With `AddRavenDbIdentityStores<TUser>()` alone, users have no roles and `UserManager.SupportsUserRole` is `false`.
 
+## Two-factor authentication
+
+Two-factor authentication works with the standard Identity APIs and needs no extra setup beyond `AddDefaultTokenProviders()` (shown in [Getting started](#getting-started)), which registers the authenticator app, email and phone providers. For `SignInManager` to remember the first factor between requests, the app also needs the Identity cookies, which `AddIdentity` registers and `AddIdentityCore` apps add with `AddAuthentication(IdentityConstants.ApplicationScheme).AddIdentityCookies()`.
+
+What's stored on the user document, all saved through `UpdateAsync` with its concurrency check:
+
+- `TwoFactorEnabled`, set with `UserManager.SetTwoFactorEnabledAsync`.
+- `TwoFactorAuthenticatorKey`, the authenticator app's shared key, set with `ResetAuthenticatorKeyAsync` (which also changes the security stamp). It's stored in plain text, because verifying a code needs it.
+- `TwoFactorRecoveryCodes`, the unused recovery codes from `GenerateNewTwoFactorRecoveryCodesAsync`. Generating new codes replaces the old ones. Like EF Core Identity, codes are stored in plain text and compared exactly. Redeeming a code removes it, and if two requests redeem the same code at once, the second gets `ConcurrencyFailure`, so a code works only once.
+
+The email and phone providers derive their codes from the security stamp, so they store nothing extra.
+
 ## Document IDs
 
 IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
@@ -134,6 +146,7 @@ store.Conventions.RegisterAsyncIdConvention<ApplicationUser>(
 
 Users saved by earlier, hand-copied versions of this store keep working:
 
+- Two-factor settings, authenticator keys and recovery codes are read from the same `TwoFactorEnabled`, `TwoFactorAuthenticatorKey` and `TwoFactorRecoveryCodes` properties.
 - Users without user name or login reservations are found through an index query. Their reservations are created on their next update.
 - Claims saved as serialized `System.Security.Claims.Claim` objects load into the new `RavenIdentityUserClaim` type.
 - A reservation with an empty value, left behind by an interrupted create in the old implementation, is treated as free: `FindByEmailAsync` returns no user, and the next create or update that needs that email, user name or login takes it over.
@@ -143,7 +156,6 @@ Role data saved by earlier builds of this store is **not** read. Those builds ga
 ## Limitations
 
 - `GetUsersInRoleAsync` and `RoleManager.Roles` use indexes, so very recent changes may be missing.
-- **Two-factor authentication:** authenticator keys and recovery codes (`IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`) aren't implemented.
 - **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
 - `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.
 
