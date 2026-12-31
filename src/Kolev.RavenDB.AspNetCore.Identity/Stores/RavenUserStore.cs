@@ -19,7 +19,10 @@ public class RavenUserStore<TUser> :
     IUserLoginStore<TUser>,
     IUserPhoneNumberStore<TUser>,
     IUserSecurityStampStore<TUser>,
-    IUserClaimStore<TUser>
+    IUserClaimStore<TUser>,
+    IUserTwoFactorStore<TUser>,
+    IUserAuthenticatorKeyStore<TUser>,
+    IUserTwoFactorRecoveryCodeStore<TUser>
     where TUser : RavenIdentityUser, new()
 {
     private bool _disposed;
@@ -752,6 +755,64 @@ public class RavenUserStore<TUser> :
             .ToListAsync(cancellationToken);
 
         return candidates.Where(u => u.Claims.Any(c => c.Matches(claim))).ToList();
+    }
+
+    // Two-factor authentication. Like the other setters, these change the user in memory; UserManager then saves
+    // it with UpdateAsync, so the change gets the userstamps/ concurrency check.
+
+    public virtual Task SetTwoFactorEnabledAsync(TUser user, bool enabled, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.TwoFactorEnabled = enabled;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<bool> GetTwoFactorEnabledAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.TwoFactorEnabled);
+    }
+
+    public virtual Task SetAuthenticatorKeyAsync(TUser user, string key, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        user.TwoFactorAuthenticatorKey = key;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<string?> GetAuthenticatorKeyAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.TwoFactorAuthenticatorKey);
+    }
+
+    public virtual Task ReplaceCodesAsync(TUser user, IEnumerable<string> recoveryCodes,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(recoveryCodes);
+        user.TwoFactorRecoveryCodes = recoveryCodes.ToList();
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Removes the code in memory; <c>UserManager.RedeemTwoFactorRecoveryCodeAsync</c> then saves the user. Of two
+    /// requests redeeming the same code from copies loaded before either saved, the second save fails with
+    /// ConcurrencyFailure, so a code can't be used twice.
+    /// </remarks>
+    public virtual Task<bool> RedeemCodeAsync(TUser user, string code, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(code);
+        // Matches EF Core Identity: exact, ordinal comparison.
+        return Task.FromResult(user.TwoFactorRecoveryCodes?.Remove(code) ?? false);
+    }
+
+    public virtual Task<int> CountCodesAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.TwoFactorRecoveryCodes?.Count ?? 0);
     }
 
     protected void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)

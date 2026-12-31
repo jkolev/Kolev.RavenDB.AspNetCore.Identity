@@ -54,12 +54,14 @@ public abstract class IdentityTestBase : RavenTestDriver
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddAuthentication();
+        // Identity cookies, so SignInManager can run the two-factor sign-in flow.
+        services.AddAuthentication(IdentityConstants.ApplicationScheme).AddIdentityCookies();
         services.AddSingleton(Store);
         services.AddScoped(sp => sp.GetRequiredService<IDocumentStore>().OpenAsyncSession(database));
         var identity = services
             .AddIdentityCore<TestUser>(o => o.User.RequireUniqueEmail = true)
-            .AddSignInManager();
+            .AddSignInManager()
+            .AddTokenProvider<AuthenticatorTokenProvider<TestUser>>(TokenOptions.DefaultAuthenticatorProvider);
         if (UseRoles)
         {
             identity.AddRoles<TestRole>().AddRavenDbIdentityStores<TestUser, TestRole>();
