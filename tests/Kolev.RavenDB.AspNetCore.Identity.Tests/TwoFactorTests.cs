@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -219,25 +218,6 @@ public class TwoFactorTests : IdentityTestBase
 
     private static SignInManager<TestUser> SignIn(AsyncServiceScope scope) =>
         scope.ServiceProvider.GetRequiredService<SignInManager<TestUser>>();
-
-    /// <summary>Gives the scope an HTTP request carrying <paramref name="cookie"/>, as a browser would send it.</summary>
-    private static HttpContext HttpContextFor(AsyncServiceScope scope, string? cookie = null)
-    {
-        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
-        context.Request.Scheme = "https";
-        context.Request.Host = new HostString("localhost");
-        if (cookie != null)
-        {
-            context.Request.Headers.Cookie = cookie;
-        }
-
-        scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext = context;
-        return context;
-    }
-
-    /// <summary>The cookies the response set, as a request's Cookie header.</summary>
-    private static string CookiesSetBy(HttpContext context) =>
-        string.Join("; ", context.Response.Headers.SetCookie.Select(c => c!.Split(';')[0]));
 
     /// <summary>What an authenticator app shows: RFC 6238 TOTP with SHA-1, 30-second steps and 6 digits.</summary>
     private static class Totp

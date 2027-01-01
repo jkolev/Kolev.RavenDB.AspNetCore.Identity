@@ -107,6 +107,12 @@ public abstract class RavenIdentityUser
     public virtual List<UserLoginInfo> Logins { get; private set; } = new List<UserLoginInfo>();
 
     /// <summary>
+    /// The user's passkeys. Change them with <see cref="UserManager{TUser}.AddOrUpdatePasskeyAsync"/> and
+    /// <see cref="UserManager{TUser}.RemovePasskeyAsync"/>, or through <c>SignInManager</c>'s passkey methods.
+    /// </summary>
+    public virtual List<RavenIdentityUserPasskey> Passkeys { get; set; } = new();
+
+    /// <summary>
     /// The unused two-factor recovery codes, in plain text as in EF Core Identity. Generate them with
     /// <see cref="UserManager{TUser}.GenerateNewTwoFactorRecoveryCodesAsync"/>; each is removed when redeemed.
     /// </summary>

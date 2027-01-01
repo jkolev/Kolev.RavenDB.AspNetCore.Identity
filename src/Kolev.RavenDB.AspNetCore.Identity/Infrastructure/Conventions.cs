@@ -45,6 +45,14 @@ public static class Conventions
         return LoginReservationKeyPrefix + Convert.ToHexStringLower(bytes);
     }
 
+    /// <summary>Prefix of the compare/exchange keys that tie a passkey's credential ID to one user.</summary>
+    public const string PasskeyReservationKeyPrefix = "passkeys/";
+
+    /// <summary>Gets the reservation key for a passkey: <c>passkeys/{sha256-hex of the credential ID}</c>.</summary>
+    /// <remarks>Hashed because credential IDs are binary, up to 1023 bytes, and compare/exchange keys ignore case.</remarks>
+    public static string PasskeyCompareExchangeKeyFor(byte[] credentialId) =>
+        PasskeyReservationKeyPrefix + Convert.ToHexStringLower(SHA256.HashData(credentialId));
+
     /// <summary>Prefix of the compare/exchange keys that hold each user's current concurrency stamp.</summary>
     public const string ConcurrencyStampKeyPrefix = "userstamps/";
 
