@@ -180,8 +180,8 @@ public class RavenUserStore<TUser> :
             return IdentityResult.Failed(DuplicateUserId(presetId));
         }
 
-        // Fail early on values another user holds. Claim free reservations: empty placeholders left by the old 3-step
-        // create, and reservations whose user was deleted outside the store.
+        // Fail early on values another user holds. Claim free reservations: only empty placeholders left by the old
+        // 3-step create (see IsFree).
         var existing = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValuesAsync<string>(candidates.Select(c => c.Key).ToArray(), cancellationToken);
         foreach (var (key, error) in candidates)
@@ -237,25 +237,52 @@ public class RavenUserStore<TUser> :
             _logger.LogInformation(e, "Email {Email}, user name {UserName}, a login or user ID {UserId} is already taken",
                 email?.Value, userName, presetId);
             var error = await FindReservationConflictAsync(null, cancellationToken, candidates.ToArray());
+            if (error != null)
+            {
+                return IdentityResult.Failed(error);
+            }
 
-            // Nothing visible conflicts: another create took the preset ID first.
-            return IdentityResult.Failed(error ??
-                (presetId != null ? DuplicateUserId(presetId) : ErrorDescriber.ConcurrencyFailure()));
+            if (presetId == null)
+            {
+                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+            }
+
+            // Nothing visible conflicts, so the preset ID's stamp value is taken: by another create, or by a user
+            // removed outside the store whose values were never released.
+            return IdentityResult.Failed(await IsLeftoverOfRemovedUserAsync(presetId, cancellationToken)
+                ? DuplicateUserId(presetId,
+                    "It belonged to a user removed outside the store whose reservations are still held; release " +
+                    "them with DeleteAsync and a copy of the user, or with ReleaseReservationsOfRemovedUserAsync.")
+                : DuplicateUserId(presetId));
         }
 
         return IdentityResult.Success;
     }
 
-    private static IdentityError DuplicateUserId(string id) => new()
+    private static IdentityError DuplicateUserId(string id, string? detail = null) => new()
     {
         Code = DuplicateUserIdCode,
-        Description = $"A user with ID '{id}' already exists."
+        Description = detail == null
+            ? $"A user with ID '{id}' already exists."
+            : $"The user ID '{id}' is still in use. {detail}"
     };
+
+    /// <summary>True if <paramref name="userId"/> has a stamp value but no document, after the barrier.</summary>
+    private async Task<bool> IsLeftoverOfRemovedUserAsync(string userId, CancellationToken cancellationToken)
+    {
+        var store = _session.Advanced.DocumentStore;
+        var stamp = await store.Operations.ForDatabase(DatabaseName).SendAsync(
+            new GetCompareExchangeValueOperation<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(userId)),
+            token: cancellationToken);
+        return stamp != null &&
+            !await ClusterTransactionBarrier.ExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken);
+    }
 
     /// <inheritdoc />
     /// <remarks>
     /// Returns ConcurrencyFailure if the user was changed since it was loaded. Clearing the email address releases
-    /// its reservation. Changing the email address or user name to one ending in <c>/</c> or <c>|</c> returns
+    /// its reservation. Missing email and user name reservations are created, which backfills users saved outside the
+    /// store. Changing the email address or user name to one ending in <c>/</c> or <c>|</c> returns
     /// InvalidEmail or InvalidUserName, as in <see cref="CreateAsync"/>.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TUser user, CancellationToken cancellationToken)
@@ -303,7 +330,11 @@ public class RavenUserStore<TUser> :
         }
 
         var oldUserName = stored.UserName;
-        var userNameChanged = !string.Equals(oldUserName, user.UserName, StringComparison.OrdinalIgnoreCase);
+        // Compare the reservation keys, not the names: OrdinalIgnoreCase and the keys' lowercasing disagree on some
+        // characters, and a name seen as changed whose key isn't would release the reservation it keeps.
+        var userNameChanged = string.IsNullOrWhiteSpace(oldUserName) ||
+            !string.Equals(Conventions.UserNameCompareExchangeKeyFor(oldUserName),
+                Conventions.UserNameCompareExchangeKeyFor(user.UserName), StringComparison.Ordinal);
         var canReserveUserName = Conventions.CanReserve(user.UserName);
         if (userNameChanged && !canReserveUserName)
         {
@@ -319,37 +350,47 @@ public class RavenUserStore<TUser> :
         var emailKey = newEmail is { } current ? Conventions.CompareExchangeKeyFor(current.Value) : null;
         var userNameKey = Conventions.UserNameCompareExchangeKeyFor(user.UserName);
 
-        if (emailChanged)
+        // Ensure the current email's reservation exists, like the user name's below; this backfills users saved
+        // without one. A legacy email that can't be reserved (it ends in '/' or '|') is left without one.
+        if (emailKey != null && Conventions.CanReserve(newEmail!.Value.Value))
         {
-            if (emailKey != null)
+            var emailReservation = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
+            if (emailReservation == null)
             {
-                var emailReservation = await writeSession.Advanced.ClusterTransaction
-                    .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
-                if (emailReservation == null)
-                {
-                    writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
-                }
-                else if (emailReservation.Value == user.Id)
-                {
-                    // Already ours.
-                }
-                else if (IsFree(emailReservation))
-                {
-                    // Claim it, conditional on its index.
-                    emailReservation.Value = user.Id;
-                }
-                else
-                {
-                    user.UserName = previousUserName;
-                    return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail!.Value.Value));
-                }
+                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
             }
+            else if (emailReservation.Value == user.Id)
+            {
+                // Already ours.
+            }
+            else if (IsFree(emailReservation))
+            {
+                // Claim it, conditional on its index.
+                emailReservation.Value = user.Id;
+            }
+            else if (emailChanged)
+            {
+                user.UserName = previousUserName;
+                return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail.Value.Value));
+            }
+            else
+            {
+                // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
+                _logger.LogWarning(
+                    "User {UserId} shares email reservation {CompareExchangeKey} with {OwnerId}; this duplicate predates email reservations",
+                    user.Id, emailKey, emailReservation.Value);
+            }
+        }
+        else if (emailKey != null)
+        {
+            _logger.LogWarning("User {UserId} has email {Email}, which can't be reserved", user.Id, user.Email);
+        }
 
-            if (oldEmail is { } old)
-            {
-                await DeleteOwnedReservationAsync(writeSession, Conventions.CompareExchangeKeyFor(old.Value), user.Id,
-                    cancellationToken);
-            }
+        if (emailChanged && oldEmail is { } old)
+        {
+            await DeleteOwnedReservationAsync(writeSession, Conventions.CompareExchangeKeyFor(old.Value), user.Id,
+                cancellationToken);
         }
 
         // Always ensure the reservation exists; this backfills legacy users. A legacy user name that can't be
@@ -476,7 +517,8 @@ public class RavenUserStore<TUser> :
     /// <remarks>
     /// Deletes the user with its reservations and stamp value. If the document is already gone, for example because
     /// it was deleted outside the store, this releases the reservations the given copy lists (those that still point
-    /// at its ID) and the stamp value, so its email, user name, logins, passkeys and ID can be used again.
+    /// at its ID) and the stamp value, so its email, user name, logins, passkeys and ID can be used again. It first
+    /// makes sure the document isn't just not visible yet, and returns ConcurrencyFailure if the user exists.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -567,13 +609,11 @@ public class RavenUserStore<TUser> :
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
+        // After the barrier, so a user created moments ago isn't taken for a removed one.
         var store = _session.Advanced.DocumentStore;
-        using (var check = store.OpenAsyncSession(DatabaseName))
+        if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken))
         {
-            if (await check.Advanced.ExistsAsync(userId, cancellationToken))
-            {
-                throw new InvalidOperationException($"User '{userId}' still exists; delete it with UserManager.DeleteAsync.");
-            }
+            throw new InvalidOperationException($"User '{userId}' still exists; delete it with UserManager.DeleteAsync.");
         }
 
         var released = await ReservationCleanup.ReleaseAsync(store, DatabaseName, userId,
@@ -590,6 +630,14 @@ public class RavenUserStore<TUser> :
     private async Task<IdentityResult> ReleaseLeftoversAsync(IAsyncDocumentSession writeSession, TUser user,
         CancellationToken cancellationToken)
     {
+        // The document may only look missing: a user created moments ago can have its reservations visible before
+        // its document. Check again once every earlier cluster-wide transaction is applied.
+        if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(_session.Advanced.DocumentStore, DatabaseName,
+                user.Id!, cancellationToken))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
         _logger.LogInformation("User {UserId} is already deleted; releasing its leftovers", user.Id);
 
         // A stamp value that doesn't match the caller's copy belongs to a newer user with this ID (perhaps one whose
@@ -745,7 +793,7 @@ public class RavenUserStore<TUser> :
         return Task.FromResult(user.LockoutEnabled);
     }
 
-    public Task SetLockoutEnabledAsync(TUser user, bool enabled, CancellationToken cancellationToken)
+    public virtual Task SetLockoutEnabledAsync(TUser user, bool enabled, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.LockoutEnabled = enabled;
@@ -961,7 +1009,7 @@ public class RavenUserStore<TUser> :
         return Task.CompletedTask;
     }
 
-    public Task<string?> GetSecurityStampAsync(TUser user, CancellationToken cancellationToken)
+    public virtual Task<string?> GetSecurityStampAsync(TUser user, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         return Task.FromResult(user.SecurityStamp);

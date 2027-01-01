@@ -1,0 +1,66 @@
+using Raven.Client.Documents;
+using Raven.Client.Documents.Operations.CompareExchange;
+using Raven.Client.Documents.Session;
+
+namespace Kolev.RavenDB.AspNetCore.Identity.Infrastructure;
+
+/// <summary>
+/// Makes the documents of cluster-wide transactions that committed earlier visible to later reads from the same store.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A cluster-wide transaction's compare/exchange values are in the cluster state as soon as it commits, but each node
+/// applies its documents afterwards. Another request can therefore see a user's reservations while
+/// the user's document still reads as missing, and take the user for one removed outside the store.
+/// </para>
+/// <para>
+/// A database applies cluster-wide transactions in commit order, and a node answers one only after applying its
+/// documents. The store remembers that transaction's index and sends it with later requests, so a node waits until it
+/// has applied it before answering. After <see cref="AwaitAsync"/>, a session opened from the same store sees every
+/// document committed by a cluster-wide transaction before the barrier.
+/// </para>
+/// </remarks>
+internal static class ClusterTransactionBarrier
+{
+    /// <summary>The prefix of the short-lived compare/exchange values the barrier writes.</summary>
+    public const string KeyPrefix = "identity-barriers/";
+
+    /// <summary>
+    /// Commits a cluster-wide transaction that creates a short-lived value, then deletes the value.
+    /// </summary>
+    public static async Task AwaitAsync(IDocumentStore store, string database, CancellationToken cancellationToken)
+    {
+        var key = KeyPrefix + Guid.NewGuid().ToString("N");
+        using (var session = store.OpenAsyncSession(new SessionOptions
+               {
+                   Database = database,
+                   TransactionMode = TransactionMode.ClusterWide,
+                   DisableAtomicDocumentWritesInClusterWideTransaction = true
+               }))
+        {
+            session.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, string.Empty);
+            await session.SaveChangesAsync(cancellationToken);
+        }
+
+        // Not needed for the barrier; only keeps the values from piling up. A leftover one is harmless.
+        var operations = store.Operations.ForDatabase(database);
+        var value = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
+            token: CancellationToken.None);
+        if (value != null)
+        {
+            await operations.SendAsync(new DeleteCompareExchangeValueOperation<string>(key, value.Index),
+                token: CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// Runs the barrier, then checks through a new session whether <paramref name="id"/> exists.
+    /// </summary>
+    public static async Task<bool> ExistsAfterBarrierAsync(IDocumentStore store, string database, string id,
+        CancellationToken cancellationToken)
+    {
+        await AwaitAsync(store, database, cancellationToken);
+        using var session = store.OpenAsyncSession(database);
+        return await session.Advanced.ExistsAsync(id, cancellationToken);
+    }
+}
