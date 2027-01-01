@@ -77,21 +77,29 @@ public class RavenUserStore<TUser> :
         return Task.FromResult(user.Id!);
     }
 
-    public virtual Task<string?> GetUserNameAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult(user.UserName);
+    public virtual Task<string?> GetUserNameAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.UserName);
+    }
 
     public virtual Task SetUserNameAsync(TUser user, string? userName, CancellationToken cancellationToken)
     {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.UserName = userName;
         return Task.CompletedTask;
     }
 
-    public virtual Task<string?> GetNormalizedUserNameAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult(user.UserName);
+    public virtual Task<string?> GetNormalizedUserNameAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.UserName);
+    }
 
     public virtual Task SetNormalizedUserNameAsync(TUser user, string? normalizedName,
         CancellationToken cancellationToken)
     {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.UserName = normalizedName?.ToLowerInvariant() ?? string.Empty;
         return Task.CompletedTask;
     }
@@ -292,13 +300,6 @@ public class RavenUserStore<TUser> :
         if (emailChanged && newEmail is { } changedEmail && !Conventions.CanReserve(changedEmail.Value))
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidEmail(user.Email));
-        }
-
-        if (emailChanged && oldEmail is { } previousEmail && newEmail != null &&
-            string.Equals(user.UserName, previousEmail.Value, StringComparison.OrdinalIgnoreCase))
-        {
-            // The user name follows the email.
-            user.UserName = user.Email;
         }
 
         var oldUserName = stored.UserName;
@@ -549,16 +550,58 @@ public class RavenUserStore<TUser> :
         return IdentityResult.Success;
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Releases the email, user name, login and passkey reservations and the stamp value of a user whose document was
+    /// removed outside the store, such as by <c>@expires</c> or in the Studio, when you don't have a copy of it.
+    /// </summary>
     /// <remarks>
-    /// Checks that the document exists before loading it, so a user created by this store after an earlier lookup in
-    /// the same request (which the request session remembers as missing) is found.
+    /// Call it only for a user you know was removed: it scans every reservation, so it's meant for maintenance, not
+    /// for requests. To find the ID from an email address, read the <c>emails/{email}</c> compare/exchange value. With a
+    /// copy of the removed user, <see cref="DeleteAsync"/> does the same without scanning.
     /// </remarks>
+    /// <returns>The number of values released.</returns>
+    /// <exception cref="InvalidOperationException">The user still exists; delete it with <c>UserManager.DeleteAsync</c>.</exception>
+    public virtual async Task<int> ReleaseReservationsOfRemovedUserAsync(string userId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(userId);
+
+        var store = _session.Advanced.DocumentStore;
+        using (var check = store.OpenAsyncSession(DatabaseName))
+        {
+            if (await check.Advanced.ExistsAsync(userId, cancellationToken))
+            {
+                throw new InvalidOperationException($"User '{userId}' still exists; delete it with UserManager.DeleteAsync.");
+            }
+        }
+
+        var released = await ReservationCleanup.ReleaseAsync(store, DatabaseName, userId,
+            [
+                Conventions.EmailReservationKeyPrefix, Conventions.UserNameReservationKeyPrefix,
+                Conventions.LoginReservationKeyPrefix, Conventions.PasskeyReservationKeyPrefix
+            ],
+            Conventions.ConcurrencyStampCompareExchangeKeyFor(userId), cancellationToken);
+        _logger.LogInformation("Released {Count} values left by removed user {UserId}", released, userId);
+        return released;
+    }
+
     /// <summary>Releases what a user deleted outside the store left behind, going by the caller's copy.</summary>
     private async Task<IdentityResult> ReleaseLeftoversAsync(IAsyncDocumentSession writeSession, TUser user,
         CancellationToken cancellationToken)
     {
         _logger.LogInformation("User {UserId} is already deleted; releasing its leftovers", user.Id);
+
+        // A stamp value that doesn't match the caller's copy belongs to a newer user with this ID (perhaps one whose
+        // document isn't visible yet), so release nothing.
+        var stampReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!),
+                cancellationToken);
+        if (stampReservation != null &&
+            !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
 
         var keys = new List<string>();
         if (!string.IsNullOrWhiteSpace(user.Email))
@@ -577,11 +620,9 @@ public class RavenUserStore<TUser> :
             await DeleteOwnedReservationAsync(writeSession, key, user.Id!, cancellationToken);
         }
 
-        var stampReservation = await writeSession.Advanced.ClusterTransaction
-            .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!),
-                cancellationToken);
         if (stampReservation != null)
         {
+            // By index, so the release fails if a new user with this ID commits first.
             writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
         }
 
@@ -600,6 +641,10 @@ public class RavenUserStore<TUser> :
         return IdentityResult.Success;
     }
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// Finds a user created by this store even after an earlier lookup in the same request recorded the ID as missing.
+    /// </remarks>
     public virtual async Task<TUser?> FindByIdAsync(string userId, CancellationToken cancellationToken)
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
@@ -709,20 +754,27 @@ public class RavenUserStore<TUser> :
 
     public virtual Task SetEmailAsync(TUser user, string? email, CancellationToken cancellationToken)
     {
-        ThrowIfDisposedOrCancelled(cancellationToken);
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         // Null clears the email address; the model stores that as an empty string.
         user.Email = email ?? string.Empty;
         return Task.CompletedTask;
     }
 
-    public Task<string?> GetEmailAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(user.Email);
-
-    public Task<bool> GetEmailConfirmedAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult(user.EmailConfirmed);
-
-    public Task SetEmailConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    public virtual Task<string?> GetEmailAsync(TUser user, CancellationToken cancellationToken)
     {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult<string?>(user.Email);
+    }
+
+    public virtual Task<bool> GetEmailConfirmedAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.EmailConfirmed);
+    }
+
+    public virtual Task SetEmailConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.EmailConfirmed = confirmed;
         return Task.CompletedTask;
     }
@@ -742,26 +794,37 @@ public class RavenUserStore<TUser> :
             .ForDatabase(DatabaseName)
             .SendAsync(new GetCompareExchangeValueOperation<string>(key), token: cancellationToken);
 
+        var email = new NormalizedEmail(normalizedEmail).Value;
+
         // An empty value is a placeholder left by the old 3-step create.
-        if (readResult == null || string.IsNullOrEmpty(readResult.Value))
+        if (readResult != null && !string.IsNullOrEmpty(readResult.Value))
         {
-            return null;
+            // The reservation can be stale if the user was changed through a regular session; trust the document.
+            var owner = await _session.LoadIfExistsAsync<TUser>(readResult.Value, cancellationToken);
+            if (owner != null && string.Equals(owner.Email, email, StringComparison.OrdinalIgnoreCase))
+            {
+                return owner;
+            }
         }
 
-        // The reservation can be stale if the user was changed through a regular session; trust the document.
-        var user = await _session.LoadIfExistsAsync<TUser>(readResult.Value, cancellationToken);
-        return user != null && string.Equals(user.Email, new NormalizedEmail(normalizedEmail).Value,
-            StringComparison.OrdinalIgnoreCase)
-            ? user
-            : null;
+        // Users without a reservation for this email, such as one changed through a regular session. The index may
+        // still list a user under an email they changed from, so check the current document.
+        var candidates = await _session.Query<TUser>()
+            .Where(u => u.Email == email)
+            .ToListAsync(cancellationToken);
+        return candidates.FirstOrDefault(u => string.Equals(u.Email, email, StringComparison.OrdinalIgnoreCase));
     }
 
-    public virtual Task<string?> GetNormalizedEmailAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(user.Email);
+    public virtual Task<string?> GetNormalizedEmailAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult<string?>(user.Email);
+    }
 
     public virtual Task SetNormalizedEmailAsync(TUser user, string? normalizedEmail,
         CancellationToken cancellationToken)
     {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.Email = normalizedEmail ?? string.Empty;
         return Task.CompletedTask;
     }
@@ -1257,22 +1320,28 @@ public class RavenUserStore<TUser> :
     /// </remarks>
     private static bool IsFree(CompareExchangeValue<string> reservation) => string.IsNullOrEmpty(reservation.Value);
 
-    public Task SetPhoneNumberAsync(TUser user, string? phoneNumber, CancellationToken cancellationToken)
+    public virtual Task SetPhoneNumberAsync(TUser user, string? phoneNumber, CancellationToken cancellationToken)
     {
-        ThrowIfDisposedOrCancelled(cancellationToken);
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.PhoneNumber = phoneNumber;
         return Task.CompletedTask;
     }
 
-    public Task<string?> GetPhoneNumberAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult(user.PhoneNumber);
-
-    public Task<bool> GetPhoneNumberConfirmedAsync(TUser user, CancellationToken cancellationToken) =>
-        Task.FromResult(user.PhoneNumberConfirmed);
-
-    public Task SetPhoneNumberConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    public virtual Task<string?> GetPhoneNumberAsync(TUser user, CancellationToken cancellationToken)
     {
-        ThrowIfDisposedOrCancelled(cancellationToken);
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.PhoneNumber);
+    }
+
+    public virtual Task<bool> GetPhoneNumberConfirmedAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult(user.PhoneNumberConfirmed);
+    }
+
+    public virtual Task SetPhoneNumberConfirmedAsync(TUser user, bool confirmed, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
         user.PhoneNumberConfirmed = confirmed;
         return Task.CompletedTask;
     }

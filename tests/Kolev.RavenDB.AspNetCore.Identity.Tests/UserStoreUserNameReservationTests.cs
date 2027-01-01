@@ -186,30 +186,51 @@ public class UserStoreUserNameReservationTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task ChangeEmail_WhenFollowingUserNameIsTaken_ReturnsDuplicateUserNameAndChangesNothing()
+    public async Task ChangeEmail_ToAnotherUsersUserName_SucceedsBecauseTheUserNameDoesNotFollow()
     {
-        // Alice's user name equals her email, so it follows an email change. Carol already uses the new
-        // address as her user name (but not as her email).
+        // Alice's user name equals her email. Carol already uses the new address as her user name (but not as her
+        // email), which doesn't matter: only the email changes.
         var aliceId = await CreateUserAsync("alice@example.com");
         var carolId = await CreateUserAsync("carol@example.com", userName: "new@example.com");
 
         await using (var scope = NewScope())
         {
             var users = Users(scope);
-            var alice = (await users.FindByIdAsync(aliceId))!;
-
-            var result = await users.SetEmailAsync(alice, "new@example.com");
-
-            Assert.False(result.Succeeded);
-            Assert.Contains(result.Errors, e => e.Code == "DuplicateUserName");
-            Assert.Equal("alice@example.com", alice.UserName);
+            var result = await users.SetEmailAsync((await users.FindByIdAsync(aliceId))!, "new@example.com");
+            Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
         }
 
         var stored = await LoadFresh(aliceId);
-        Assert.Equal("alice@example.com", stored!.Email);
+        Assert.Equal("new@example.com", stored!.Email);
         Assert.Equal("alice@example.com", stored.UserName);
-        Assert.Equal(aliceId, await ReservationFor("alice@example.com"));
-        Assert.Null(await ReservationFor("new@example.com"));
+        Assert.Equal(aliceId, await ReservationFor("new@example.com"));
+        Assert.Equal(aliceId, await UserNameReservationFor("alice@example.com"));
         Assert.Equal(carolId, await UserNameReservationFor("new@example.com"));
+    }
+
+    [Fact]
+    public async Task ChangeEmail_ToOneWithCharactersNotAllowedInUserNames_KeepsTheUserUpdatable()
+    {
+        // Identity's default email check accepts '!', its default user name check doesn't. The user name used to
+        // follow the email here, which left a name that failed validation on every later update.
+        var id = await CreateUserAsync("alice@example.com");
+
+        await using (var scope = NewScope())
+        {
+            var users = Users(scope);
+            var result = await users.SetEmailAsync((await users.FindByIdAsync(id))!, "a!b@example.com");
+            Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
+        }
+
+        await using (var scope = NewScope())
+        {
+            var users = Users(scope);
+            var user = (await users.FindByIdAsync(id))!;
+            // What a failed sign-in does; it must still be saved so lockout works.
+            var failed = await users.AccessFailedAsync(user);
+            Assert.True(failed.Succeeded, string.Join(", ", failed.Errors.Select(e => e.Code)));
+        }
+
+        Assert.Equal(1, (await LoadFresh(id))!.AccessFailedCount);
     }
 }
