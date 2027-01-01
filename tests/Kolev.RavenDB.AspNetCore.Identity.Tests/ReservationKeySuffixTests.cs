@@ -98,6 +98,68 @@ public class ReservationKeySuffixTests : IdentityTestBase
         Assert.Equal("Legacy", (await LoadFresh(id))!.DisplayName);
     }
 
+    private async Task<string> StoreLegacyUserAsync(string email, string userName)
+    {
+        // Saved outside the store, as before these values were rejected.
+        using var session = Store.OpenAsyncSession();
+        var legacy = new TestUser { Email = email, UserName = userName };
+        await session.StoreAsync(legacy);
+        await session.SaveChangesAsync();
+        return legacy.Id!;
+    }
+
+    [Theory]
+    [InlineData("legacy@example.com", "legacy/")]
+    [InlineData("legacy@example.com/", "legacy")]
+    [InlineData("legacy@example.com|", "legacy|")]
+    public async Task LegacyUserWithAValueEndingInSlashOrPipe_CanBeDeleted(string email, string userName)
+    {
+        // Reading such keys in a cluster-wide session works; only writing them is rejected.
+        var id = await StoreLegacyUserAsync(email, userName);
+
+        await using var scope = NewScope();
+        var store = UserStore(scope);
+        var result = await store.DeleteAsync((await store.FindByIdAsync(id, CancellationToken.None))!,
+            CancellationToken.None);
+
+        Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
+        Assert.Null(await LoadFresh(id));
+    }
+
+    [Fact]
+    public async Task LegacyUserWithAUserNameEndingInSlash_CanBeRenamed()
+    {
+        var id = await StoreLegacyUserAsync("legacy@example.com", "legacy/");
+
+        await using (var scope = NewScope())
+        {
+            var store = UserStore(scope);
+            var user = (await store.FindByIdAsync(id, CancellationToken.None))!;
+            user.UserName = "legacy";
+            var result = await store.UpdateAsync(user, CancellationToken.None);
+            Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
+        }
+
+        Assert.Equal(id, await UserNameReservationFor("legacy"));
+    }
+
+    [Fact]
+    public async Task LegacyUserWithAnEmailEndingInSlash_CanChangeIt()
+    {
+        var id = await StoreLegacyUserAsync("legacy@example.com/", "legacy");
+
+        await using (var scope = NewScope())
+        {
+            var store = UserStore(scope);
+            var user = (await store.FindByIdAsync(id, CancellationToken.None))!;
+            user.Email = "legacy@example.com";
+            var result = await store.UpdateAsync(user, CancellationToken.None);
+            Assert.True(result.Succeeded, string.Join(", ", result.Errors.Select(e => e.Code)));
+        }
+
+        Assert.Equal(id, await ReservationFor("legacy@example.com"));
+    }
+
     [Fact]
     public async Task SlashOrPipeInsideAnEmailOrUserName_IsStillAllowed()
     {

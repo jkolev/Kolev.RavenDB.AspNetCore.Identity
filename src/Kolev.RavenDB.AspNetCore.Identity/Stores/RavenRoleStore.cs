@@ -67,7 +67,9 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// A name ending in <c>/</c> or <c>|</c> returns InvalidRoleName: RavenDB doesn't accept compare/exchange keys
     /// with those endings in a cluster-wide transaction. If <see cref="RavenIdentityRole.Id"/> is already set, it is
     /// used as the document ID: an existing document there returns <see cref="DuplicateRoleIdCode"/>, and an ID
-    /// ending in <c>/</c> or <c>|</c> throws <see cref="ArgumentException"/>. If the save fails with an exception
+    /// ending in <c>/</c> or <c>|</c> throws <see cref="ArgumentException"/>. A preset ID is first removed from every
+    /// <typeparamref name="TUser"/> that still lists it from a deleted role, so they don't get the new role; if that
+    /// fails, the role isn't created and <see cref="RoleIdStillAssignedCode"/> is returned. If the save fails with an exception
     /// other than a conflict, the new ID and stamp stay on the role, because the save may have committed; a retry
     /// then returns DuplicateRoleId if it did.
     /// </remarks>
@@ -104,6 +106,22 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
         }
 
+        // A role deleted earlier with this ID may have left it on users (its cleanup can fail), and those users
+        // would get the new role. Remove it first, and don't create the role if that can't finish.
+        if (presetId != null)
+        {
+            try
+            {
+                await RemoveRoleFromUsersCoreAsync(presetId, cancellationToken);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _logger.LogWarning(e, "Couldn't remove role ID {RoleId} from users before creating a role with it",
+                    presetId);
+                return IdentityResult.Failed(RoleIdStillAssigned(presetId));
+            }
+        }
+
         var previousConcurrencyStamp = role.ConcurrencyStamp;
         role.ConcurrencyStamp = Guid.NewGuid().ToString();
 
@@ -138,8 +156,18 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                 return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
             }
 
-            // The name is free: another create took the preset ID first.
-            return IdentityResult.Failed(presetId != null ? DuplicateRoleId(presetId) : ErrorDescriber.ConcurrencyFailure());
+            if (presetId == null)
+            {
+                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+            }
+
+            // The name is free, so the preset ID's stamp value is taken: by another create, or by a role removed
+            // outside the store whose values were never released.
+            return IdentityResult.Failed(await IsLeftoverOfRemovedRoleAsync(presetId, cancellationToken)
+                ? DuplicateRoleId(presetId,
+                    "It belonged to a role removed outside the store whose reservations are still held; release " +
+                    "them with DeleteAsync and a copy of the role, or with ReleaseReservationsOfRemovedRoleAsync.")
+                : DuplicateRoleId(presetId));
         }
 
         return IdentityResult.Success;
@@ -243,11 +271,11 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// <inheritdoc />
     /// <remarks>
     /// Deletes the role with its name reservation and stamp value, then removes its ID from every
-    /// <typeparamref name="TUser"/>. That second step only tidies up: a new role never reuses the ID, so a user who
-    /// still lists it (for example because the step failed or raced with a save) doesn't get any role back. Its
-    /// failure is logged, not thrown. Deleting a role that is already gone (an earlier call, or a delete outside the
-    /// store) releases its name reservation and stamp value if they still point at it, reruns the cleanup and
-    /// returns Success.
+    /// <typeparamref name="TUser"/>, ignoring case. That second step's failure is logged, not thrown: generated IDs
+    /// aren't reused, and creating a role with a preset ID first removes that ID from users. Deleting a role that is
+    /// already gone (an earlier call, or a delete outside the store) releases its name reservation and stamp value if
+    /// they still point at it, reruns the cleanup and returns Success. It returns ConcurrencyFailure instead, and
+    /// touches nothing, if a role with this ID exists again or its values changed meanwhile.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -293,6 +321,14 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             }
             else
             {
+                // The document may only look missing: a role created moments ago can have its values visible
+                // before its document. Check again once every earlier cluster-wide transaction is applied.
+                if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(Store, DatabaseName, roleId,
+                        cancellationToken))
+                {
+                    return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                }
+
                 // Already deleted, by an earlier call or outside the store. Release what still points at it.
                 _logger.LogInformation("Role {RoleId} is already deleted; releasing its leftovers", roleId);
                 var nameReservation = await writeSession.Advanced.ClusterTransaction
@@ -326,8 +362,10 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                     }
                     catch (Exception e) when (IsConcurrencyConflict(e))
                     {
-                        // Someone else released or reused them first; nothing left to do here.
+                        // Something changed them meanwhile, such as a new role with the same ID. Don't touch its
+                        // members.
                         _logger.LogInformation(e, "Leftovers of role {RoleId} changed while releasing them", roleId);
+                        return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
                     }
                 }
             }
@@ -355,12 +393,10 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(roleId);
 
-        using (var check = Store.OpenAsyncSession(DatabaseName))
+        // After the barrier, so a role created moments ago isn't taken for a removed one.
+        if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(Store, DatabaseName, roleId, cancellationToken))
         {
-            if (await check.Advanced.ExistsAsync(roleId, cancellationToken))
-            {
-                throw new InvalidOperationException($"Role '{roleId}' still exists; delete it with RoleManager.DeleteAsync.");
-            }
+            throw new InvalidOperationException($"Role '{roleId}' still exists; delete it with RoleManager.DeleteAsync.");
         }
 
         var released = await ReservationCleanup.ReleaseAsync(Store, DatabaseName, roleId,
@@ -513,13 +549,50 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// </remarks>
     private static bool IsFree(CompareExchangeValue<string> reservation) => string.IsNullOrEmpty(reservation.Value);
 
-    private static IdentityError DuplicateRoleId(string id) => new()
+    private static IdentityError DuplicateRoleId(string id, string? detail = null) => new()
     {
         Code = DuplicateRoleIdCode,
-        Description = $"A role with ID '{id}' already exists."
+        Description = detail == null
+            ? $"A role with ID '{id}' already exists."
+            : $"The role ID '{id}' is still in use. {detail}"
     };
 
+    /// <summary>The error code returned when a preset role ID couldn't be removed from users before the create.</summary>
+    public const string RoleIdStillAssignedCode = "RoleIdStillAssigned";
+
+    private static IdentityError RoleIdStillAssigned(string id) => new()
+    {
+        Code = RoleIdStillAssignedCode,
+        Description =
+            $"Users may still list the role ID '{id}' from a deleted role, and removing it from them failed; try again."
+    };
+
+    /// <summary>True if <paramref name="roleId"/> has a stamp value but no document, after the barrier.</summary>
+    private async Task<bool> IsLeftoverOfRemovedRoleAsync(string roleId, CancellationToken cancellationToken)
+    {
+        var stamp = await Store.Operations.ForDatabase(DatabaseName).SendAsync(
+            new GetCompareExchangeValueOperation<string>(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId)),
+            token: cancellationToken);
+        return stamp != null &&
+            !await ClusterTransactionBarrier.ExistsAfterBarrierAsync(Store, DatabaseName, roleId, cancellationToken);
+    }
+
     private async Task RemoveRoleFromUsersAsync(string roleId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RemoveRoleFromUsersCoreAsync(roleId, cancellationToken);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e,
+                "Couldn't remove deleted role {RoleId} from users; creating a role with this ID removes it first",
+                roleId);
+        }
+    }
+
+    /// <summary>Removes <paramref name="roleId"/> from every user that lists it, ignoring case like document IDs.</summary>
+    private async Task RemoveRoleFromUsersCoreAsync(string roleId, CancellationToken cancellationToken)
     {
         var collection = Store.Conventions.GetCollectionName(typeof(TUser)).Replace("'", "\\'");
         var query = new IndexQuery
@@ -528,26 +601,19 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                       from '{{collection}}' as u
                       where u.Roles = $role
                       update {
-                          u.Roles = u.Roles.filter(r => r !== $role);
+                          var role = $role.toLowerCase();
+                          u.Roles = u.Roles.filter(r => r == null || r.toLowerCase() !== role);
                       }
                       """,
             QueryParameters = new Parameters { ["role"] = roleId }
         };
 
-        try
-        {
-            // Not allowing stale results, so users added to the role just before the delete are included.
-            var operation = await Store.Operations.ForDatabase(DatabaseName).SendAsync(
-                new PatchByQueryOperation(query,
-                    new QueryOperationOptions { StaleTimeout = MembershipCleanupStaleTimeout }),
-                token: cancellationToken);
-            await operation.WaitForCompletionAsync(cancellationToken);
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e,
-                "Couldn't remove deleted role {RoleId} from users; they keep an ID no role will reuse", roleId);
-        }
+        // Not allowing stale results, so users added to the role just before the delete are included.
+        var operation = await Store.Operations.ForDatabase(DatabaseName).SendAsync(
+            new PatchByQueryOperation(query,
+                new QueryOperationOptions { StaleTimeout = MembershipCleanupStaleTimeout }),
+            token: cancellationToken);
+        await operation.WaitForCompletionAsync(cancellationToken);
     }
 
     /// <summary>Evicts whichever instance the request session tracks for <paramref name="roleId"/>.</summary>
