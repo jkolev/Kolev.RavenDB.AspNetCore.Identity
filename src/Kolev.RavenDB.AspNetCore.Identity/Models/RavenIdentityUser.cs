@@ -113,7 +113,8 @@ public abstract class RavenIdentityUser
     public virtual List<string> TwoFactorRecoveryCodes { get; set; } = new List<string>();
 
     /// <summary>
-    /// The list of authorization tokens from 3rd party authentication, e.g. Google, Microsoft, GitHub, etc.
+    /// Authentication tokens, such as the access and refresh tokens of an external login. Change them with
+    /// <see cref="UserManager{TUser}.SetAuthenticationTokenAsync"/> and <see cref="UserManager{TUser}.RemoveAuthenticationTokenAsync"/>.
     /// </summary>
     public virtual List<IdentityUserAuthToken> Tokens { get; set; } = new List<IdentityUserAuthToken>();
 

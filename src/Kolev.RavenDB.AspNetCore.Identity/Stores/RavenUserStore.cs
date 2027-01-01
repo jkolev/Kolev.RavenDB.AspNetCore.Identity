@@ -22,7 +22,8 @@ public class RavenUserStore<TUser> :
     IUserClaimStore<TUser>,
     IUserTwoFactorStore<TUser>,
     IUserAuthenticatorKeyStore<TUser>,
-    IUserTwoFactorRecoveryCodeStore<TUser>
+    IUserTwoFactorRecoveryCodeStore<TUser>,
+    IUserAuthenticationTokenStore<TUser>
     where TUser : RavenIdentityUser, new()
 {
     private bool _disposed;
@@ -814,6 +815,64 @@ public class RavenUserStore<TUser> :
         ThrowIfNullDisposedCancelled(user, cancellationToken);
         return Task.FromResult(user.TwoFactorRecoveryCodes?.Count ?? 0);
     }
+
+    // Authentication tokens, such as an external provider's access and refresh tokens. Stored on the user and
+    // saved by UpdateAsync, which UserManager calls after each change.
+
+    /// <inheritdoc />
+    /// <remarks>Replaces the value of a token with the same provider and name (ordinal), or adds the token.</remarks>
+    public virtual Task SetTokenAsync(TUser user, string loginProvider, string name, string? value,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(loginProvider);
+        ArgumentNullException.ThrowIfNull(name);
+
+        user.Tokens ??= [];
+        var token = FindToken(user, loginProvider, name);
+        if (token == null)
+        {
+            user.Tokens.Add(new IdentityUserAuthToken
+            {
+                UserId = user.Id ?? string.Empty,
+                LoginProvider = loginProvider,
+                Name = name,
+                Value = value
+            });
+        }
+        else
+        {
+            token.Value = value;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public virtual Task RemoveTokenAsync(TUser user, string loginProvider, string name,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(loginProvider);
+        ArgumentNullException.ThrowIfNull(name);
+        user.Tokens?.RemoveAll(t => IsToken(t, loginProvider, name));
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<string?> GetTokenAsync(TUser user, string loginProvider, string name,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(loginProvider);
+        ArgumentNullException.ThrowIfNull(name);
+        return Task.FromResult(FindToken(user, loginProvider, name)?.Value);
+    }
+
+    private static IdentityUserAuthToken? FindToken(TUser user, string loginProvider, string name) =>
+        user.Tokens?.FirstOrDefault(t => IsToken(t, loginProvider, name));
+
+    private static bool IsToken(IdentityUserAuthToken token, string loginProvider, string name) =>
+        string.Equals(token.LoginProvider, loginProvider, StringComparison.Ordinal) &&
+        string.Equals(token.Name, name, StringComparison.Ordinal);
 
     protected void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)
     {
