@@ -95,16 +95,17 @@ public abstract class RavenIdentityUser
     public virtual IReadOnlyList<string> Roles
     {
         get => _roles;
-        private set => _roles = value.ToList();
+        // Null for a document saved with "Roles": null.
+        private set => _roles = value?.ToList() ?? [];
     }
 
     /// <summary>The user's claims. Modify them through <see cref="UserManager{TUser}"/>.</summary>
-    public virtual List<RavenIdentityUserClaim> Claims { get; private set; } = new();
+    public virtual List<RavenIdentityUserClaim> Claims { get; private set => field = value ?? []; } = new();
 
     /// <summary>
     /// The logins of the user.
     /// </summary>
-    public virtual List<UserLoginInfo> Logins { get; private set; } = new List<UserLoginInfo>();
+    public virtual List<UserLoginInfo> Logins { get; private set => field = value ?? []; } = new List<UserLoginInfo>();
 
     /// <summary>
     /// The user's passkeys. Change them with <see cref="UserManager{TUser}.AddOrUpdatePasskeyAsync"/> and
