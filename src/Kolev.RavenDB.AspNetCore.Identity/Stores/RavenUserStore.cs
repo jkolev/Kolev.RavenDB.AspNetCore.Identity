@@ -115,7 +115,9 @@ public class RavenUserStore<TUser> :
     /// <remarks>
     /// Saves the user and its email, user name, login and passkey reservations in one cluster-wide transaction. A user
     /// without an email address gets no email reservation. If <see cref="RavenIdentityUser.Id"/> is already set,
-    /// it is used as the document ID and must not belong to an existing document.
+    /// it is used as the document ID and must not belong to an existing document. An email address or user name
+    /// ending in <c>/</c> or <c>|</c> returns InvalidEmail or InvalidUserName, because RavenDB doesn't accept
+    /// reservation keys with those endings in a cluster-wide transaction.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -126,6 +128,16 @@ public class RavenUserStore<TUser> :
         if (string.IsNullOrWhiteSpace(userName))
         {
             throw new ArgumentException("The user needs a user name or an email address.", nameof(user));
+        }
+
+        if (email is { } checkedEmail && !Conventions.CanReserve(checkedEmail.Value))
+        {
+            return IdentityResult.Failed(ErrorDescriber.InvalidEmail(user.Email));
+        }
+
+        if (!Conventions.CanReserve(userName))
+        {
+            return IdentityResult.Failed(ErrorDescriber.InvalidUserName(user.UserName ?? userName));
         }
 
         var presetId = string.IsNullOrWhiteSpace(user.Id) ? null : user.Id;
@@ -227,7 +239,8 @@ public class RavenUserStore<TUser> :
     /// <inheritdoc />
     /// <remarks>
     /// Returns ConcurrencyFailure if the user was changed since it was loaded. Clearing the email address releases
-    /// its reservation.
+    /// its reservation. Changing the email address or user name to one ending in <c>/</c> or <c>|</c> returns
+    /// InvalidEmail or InvalidUserName, as in <see cref="CreateAsync"/>.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -268,6 +281,10 @@ public class RavenUserStore<TUser> :
         var oldEmail = string.IsNullOrWhiteSpace(stored.Email) ? (NormalizedEmail?)null : new NormalizedEmail(stored.Email);
         var newEmail = string.IsNullOrWhiteSpace(user.Email) ? (NormalizedEmail?)null : new NormalizedEmail(user.Email);
         var emailChanged = oldEmail != newEmail;
+        if (emailChanged && newEmail is { } changedEmail && !Conventions.CanReserve(changedEmail.Value))
+        {
+            return IdentityResult.Failed(ErrorDescriber.InvalidEmail(user.Email));
+        }
 
         if (emailChanged && oldEmail is { } previousEmail && newEmail != null &&
             string.Equals(user.UserName, previousEmail.Value, StringComparison.OrdinalIgnoreCase))
@@ -278,6 +295,13 @@ public class RavenUserStore<TUser> :
 
         var oldUserName = stored.UserName;
         var userNameChanged = !string.Equals(oldUserName, user.UserName, StringComparison.OrdinalIgnoreCase);
+        var canReserveUserName = Conventions.CanReserve(user.UserName);
+        if (userNameChanged && !canReserveUserName)
+        {
+            var error = ErrorDescriber.InvalidUserName(user.UserName);
+            user.UserName = previousUserName;
+            return IdentityResult.Failed(error);
+        }
 
         // Save the caller's instance instead, keeping the stored metadata (such as @expires or custom keys).
         var storedMetadata = DocumentMetadata.Capture(writeSession, stored);
@@ -315,10 +339,18 @@ public class RavenUserStore<TUser> :
             }
         }
 
-        // Always ensure the reservation exists; this backfills legacy users.
-        var userNameReservation = await writeSession.Advanced.ClusterTransaction
-            .GetCompareExchangeValueAsync<string>(userNameKey, cancellationToken);
-        if (userNameReservation == null)
+        // Always ensure the reservation exists; this backfills legacy users. A legacy user name that can't be
+        // reserved (it ends in '/' or '|') is left without one, so the user can still be updated.
+        var userNameReservation = canReserveUserName
+            ? await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValueAsync<string>(userNameKey, cancellationToken)
+            : null;
+        if (!canReserveUserName)
+        {
+            _logger.LogWarning("User {UserId} has user name {UserName}, which can't be reserved", user.Id,
+                user.UserName);
+        }
+        else if (userNameReservation == null)
         {
             writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
         }

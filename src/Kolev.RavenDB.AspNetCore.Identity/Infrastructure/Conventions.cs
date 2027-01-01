@@ -31,6 +31,12 @@ public static class Conventions
         return UserNameReservationKeyPrefix + userName.ToLowerInvariant();
     }
 
+    /// <summary>
+    /// False for values whose reservation key RavenDB rejects in a cluster-wide transaction: keys (like document IDs)
+    /// there can't end in <c>/</c> or <c>|</c>.
+    /// </summary>
+    internal static bool CanReserve(string value) => !value.EndsWith('/') && !value.EndsWith('|');
+
     /// <summary>Prefix of the compare/exchange keys that tie an external login to one user.</summary>
     public const string LoginReservationKeyPrefix = "logins/";
 
