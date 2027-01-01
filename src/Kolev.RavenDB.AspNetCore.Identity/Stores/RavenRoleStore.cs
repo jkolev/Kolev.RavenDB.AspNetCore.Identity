@@ -59,12 +59,17 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         _disposed = true;
     }
 
+    /// <summary>The error code returned when creating a role whose preset ID is already taken.</summary>
+    public const string DuplicateRoleIdCode = "DuplicateRoleId";
+
     /// <inheritdoc />
     /// <remarks>
     /// A name ending in <c>/</c> or <c>|</c> returns InvalidRoleName: RavenDB doesn't accept compare/exchange keys
-    /// with those endings in a cluster-wide transaction. If the save fails with an exception other than a conflict,
-    /// the new ID and stamp stay on the role, because the save may have committed; a retry then returns
-    /// DuplicateRoleName if it did.
+    /// with those endings in a cluster-wide transaction. If <see cref="RavenIdentityRole.Id"/> is already set, it is
+    /// used as the document ID: an existing document there returns <see cref="DuplicateRoleIdCode"/>, and an ID
+    /// ending in <c>/</c> or <c>|</c> throws <see cref="ArgumentException"/>. If the save fails with an exception
+    /// other than a conflict, the new ID and stamp stay on the role, because the save may have committed; a retry
+    /// then returns DuplicateRoleName if it did.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -74,17 +79,47 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
         }
-        var nameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
 
-        var previousId = role.Id;
+        var presetId = string.IsNullOrWhiteSpace(role.Id) ? null : role.Id;
+        if (presetId != null && !Conventions.CanReserve(presetId))
+        {
+            throw new ArgumentException(
+                $"The role ID '{presetId}' can't end in '/' or '|': RavenDB doesn't accept such IDs in a cluster-wide transaction.",
+                nameof(role));
+        }
+
+        var nameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
+        using var writeSession = OpenClusterWideSession();
+
+        // Atomic guards are off, so storing over an existing document would silently replace it.
+        if (presetId != null && await writeSession.Advanced.ExistsAsync(presetId, cancellationToken))
+        {
+            return IdentityResult.Failed(DuplicateRoleId(presetId));
+        }
+
+        var nameReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(nameKey, cancellationToken);
+        if (nameReservation != null && !await IsFreeAsync(writeSession, nameKey, nameReservation, cancellationToken))
+        {
+            return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
+        }
+
         var previousConcurrencyStamp = role.ConcurrencyStamp;
         role.ConcurrencyStamp = Guid.NewGuid().ToString();
 
-        using var writeSession = OpenClusterWideSession();
         await writeSession.StoreAsync(role, cancellationToken);
         var roleId = IdOf(role);
 
-        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(nameKey, roleId);
+        if (nameReservation == null)
+        {
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(nameKey, roleId);
+        }
+        else
+        {
+            // Conditional on its index, like a create is conditional on the key not existing.
+            nameReservation.Value = roleId;
+        }
+
         writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
             Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId), role.ConcurrencyStamp);
 
@@ -95,10 +130,16 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         catch (Exception e) when (IsConcurrencyConflict(e))
         {
             // Rejected as a whole, so nothing was saved; undo the in-memory changes.
-            role.Id = previousId;
+            role.Id = presetId;
             role.ConcurrencyStamp = previousConcurrencyStamp;
             _logger.LogInformation(e, "Role name {RoleName} or role {RoleId} is already taken", normalizedName, roleId);
-            return await DescribeConflictAsync(nameKey, roleId: null, role.Name ?? normalizedName, cancellationToken);
+            if (await IsNameHeldByAnotherAsync(nameKey, roleId: null, cancellationToken))
+            {
+                return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
+            }
+
+            // The name is free: another create took the preset ID first.
+            return IdentityResult.Failed(presetId != null ? DuplicateRoleId(presetId) : ErrorDescriber.ConcurrencyFailure());
         }
 
         return IdentityResult.Success;
@@ -114,10 +155,6 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
         var normalizedName = NormalizedNameOf(role);
-        if (!IsValidName(normalizedName))
-        {
-            return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
-        }
 
         using var writeSession = OpenClusterWideSession();
 
@@ -136,13 +173,27 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         var newNameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
         if (!string.Equals(oldNameKey, newNameKey, StringComparison.Ordinal))
         {
+            // Only a new name is checked, so a role stored earlier with such a name can still be updated.
+            if (!IsValidName(normalizedName))
+            {
+                return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
+            }
+
             var newNameReservation = await writeSession.Advanced.ClusterTransaction
                 .GetCompareExchangeValueAsync<string>(newNameKey, cancellationToken);
             if (newNameReservation == null)
             {
                 writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(newNameKey, roleId);
             }
-            else if (newNameReservation.Value != roleId)
+            else if (newNameReservation.Value == roleId)
+            {
+                // Already ours.
+            }
+            else if (await IsFreeAsync(writeSession, newNameKey, newNameReservation, cancellationToken))
+            {
+                newNameReservation.Value = roleId;
+            }
+            else
             {
                 return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
             }
@@ -390,14 +441,46 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
 
     /// <summary>Maps a failed save to DuplicateRoleName if another role holds the name, else ConcurrencyFailure.</summary>
     private async Task<IdentityResult> DescribeConflictAsync(string nameKey, string? roleId, string roleName,
+        CancellationToken cancellationToken) =>
+        await IsNameHeldByAnotherAsync(nameKey, roleId, cancellationToken)
+            ? IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(roleName))
+            : IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+
+    private async Task<bool> IsNameHeldByAnotherAsync(string nameKey, string? roleId,
         CancellationToken cancellationToken)
     {
         var reservation = await Store.Operations.ForDatabase(DatabaseName)
             .SendAsync(new GetCompareExchangeValueOperation<string>(nameKey), token: cancellationToken);
-        return reservation != null && reservation.Value != roleId
-            ? IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(roleName))
-            : IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        return reservation != null && !string.IsNullOrEmpty(reservation.Value) && reservation.Value != roleId;
     }
+
+    /// <summary>
+    /// Whether a name reservation held by someone else can be claimed: it's empty, or its role no longer exists,
+    /// for example because it was deleted outside the store. Claims are conditional on the reservation's index.
+    /// </summary>
+    private async Task<bool> IsFreeAsync(IAsyncDocumentSession writeSession, string key,
+        CompareExchangeValue<string> reservation, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(reservation.Value))
+        {
+            return true;
+        }
+
+        if (await writeSession.Advanced.ExistsAsync(reservation.Value, cancellationToken))
+        {
+            return false;
+        }
+
+        _logger.LogWarning("Reservation {CompareExchangeKey} belongs to {RoleId}, which no longer exists; taking it over",
+            key, reservation.Value);
+        return true;
+    }
+
+    private static IdentityError DuplicateRoleId(string id) => new()
+    {
+        Code = DuplicateRoleIdCode,
+        Description = $"A role with ID '{id}' already exists."
+    };
 
     private async Task RemoveRoleFromUsersAsync(string roleId, CancellationToken cancellationToken)
     {
