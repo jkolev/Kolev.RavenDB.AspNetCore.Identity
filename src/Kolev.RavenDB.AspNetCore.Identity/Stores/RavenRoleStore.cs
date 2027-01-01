@@ -69,7 +69,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// used as the document ID: an existing document there returns <see cref="DuplicateRoleIdCode"/>, and an ID
     /// ending in <c>/</c> or <c>|</c> throws <see cref="ArgumentException"/>. If the save fails with an exception
     /// other than a conflict, the new ID and stamp stay on the role, because the save may have committed; a retry
-    /// then returns DuplicateRoleName if it did.
+    /// then returns DuplicateRoleId if it did.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -99,7 +99,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
 
         var nameReservation = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValueAsync<string>(nameKey, cancellationToken);
-        if (nameReservation != null && !await IsFreeAsync(writeSession, nameKey, nameReservation, cancellationToken))
+        if (nameReservation != null && !IsFree(nameReservation))
         {
             return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
         }
@@ -189,7 +189,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             {
                 // Already ours.
             }
-            else if (await IsFreeAsync(writeSession, newNameKey, newNameReservation, cancellationToken))
+            else if (IsFree(newNameReservation))
             {
                 newNameReservation.Value = roleId;
             }
@@ -221,7 +221,15 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         {
             await writeSession.SaveChangesAsync(cancellationToken);
         }
-        catch (Exception e) when (IsConcurrencyConflict(e))
+        catch (Exception e) when (!IsConcurrencyConflict(e))
+        {
+            // A timeout or a dropped connection: the save may have committed. Keep the new stamp, which is right if it
+            // did, and evict the request session's copy so a later save there can't write the role back without its
+            // name reservation.
+            await EvictFromRequestSessionAsync(roleId, CancellationToken.None);
+            throw;
+        }
+        catch (Exception e)
         {
             role.ConcurrencyStamp = previousConcurrencyStamp;
             _logger.LogInformation(e, "Concurrency conflict updating role {RoleId}", roleId);
@@ -455,26 +463,15 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     }
 
     /// <summary>
-    /// Whether a name reservation held by someone else can be claimed: it's empty, or its role no longer exists,
-    /// for example because it was deleted outside the store. Claims are conditional on the reservation's index.
+    /// Whether a name reservation held by someone else can be claimed: only an empty one. Claims are conditional on
+    /// the reservation's index.
     /// </summary>
-    private async Task<bool> IsFreeAsync(IAsyncDocumentSession writeSession, string key,
-        CompareExchangeValue<string> reservation, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrEmpty(reservation.Value))
-        {
-            return true;
-        }
-
-        if (await writeSession.Advanced.ExistsAsync(reservation.Value, cancellationToken))
-        {
-            return false;
-        }
-
-        _logger.LogWarning("Reservation {CompareExchangeKey} belongs to {RoleId}, which no longer exists; taking it over",
-            key, reservation.Value);
-        return true;
-    }
+    /// <remarks>
+    /// A reservation whose role can't be found is not free: a cluster-wide transaction's compare/exchange values can
+    /// become visible before its documents, so the role may have been created a moment ago. Reservations of roles
+    /// deleted outside the store are released by <see cref="DeleteAsync"/> with the deleted role's copy.
+    /// </remarks>
+    private static bool IsFree(CompareExchangeValue<string> reservation) => string.IsNullOrEmpty(reservation.Value);
 
     private static IdentityError DuplicateRoleId(string id) => new()
     {
