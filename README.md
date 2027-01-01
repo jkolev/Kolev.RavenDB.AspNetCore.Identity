@@ -87,12 +87,24 @@ See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete 
 Each reservation's value is the owning user's or role's ID; a `userstamps/` or `rolestamps/` value is the current `ConcurrencyStamp`. Login and passkey keys are hashed because provider keys and credential IDs are case-sensitive (credential IDs are binary) and compare/exchange keys aren't.
 
 - **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName`, `LoginAlreadyAssociated` or `DuplicatePasskey`, and nothing is written. A user without an email address gets no email reservation. If you set the user's `Id` before creating it and that ID is taken, the result is `DuplicateUserId`. An email address or user name ending in `/` or `|` returns `InvalidEmail` or `InvalidUserName`, because RavenDB doesn't accept compare/exchange keys with those endings in a cluster-wide transaction. Identity's default email check accepts such addresses, so this can happen with default settings; `/` and `|` elsewhere in the value are fine.
-- **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and passkeys and releases removed ones, all in one transaction. Changing the email address or user name to one ending in `/` or `|` fails the same way as on create.
+- **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and passkeys and releases removed ones, all in one transaction. Changing the email address or user name to one ending in `/` or `|` fails the same way as on create. Changing the email doesn't change the user name, even if it was the old email: if your app uses the email as the user name, call `UserManager.SetUserNameAsync` as well, which validates the new name.
 - **Delete** removes the user and its reservations together.
 
 Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and the `userstamps/` value cover what the guards would protect: the transaction only commits if that value hasn't changed since it was read, so of two updates based on the same copy, the second fails with `ConcurrencyFailure`. Users saved before `userstamps/` values existed get one on their next update. Writes made through a regular session aren't checked against it, so a later update through the store, based on a copy loaded before that write, can overwrite it.
 
-If you delete users or roles outside the store, for example from an admin tool, their reservations stay behind and keep those emails, user names, logins, passkeys, role names and IDs blocked. The store doesn't take over a reservation just because its owner can't be found, because a cluster-wide transaction's reservations can become visible a moment before its documents, so the owner may have just been created. To release them, call `UserManager.DeleteAsync` or `RoleManager.DeleteAsync` with the deleted user's or role's last known copy: when the document is already gone, the store releases the reservations that copy lists and that still point at its ID. Or delete the `emails/`, `usernames/`, `logins/`, `passkeys/` and `userstamps/` values, and the `roles/` and `rolestamps/` values, yourself.
+If you delete users or roles outside the store, for example from an admin tool, their reservations stay behind and keep those emails, user names, logins, passkeys, role names and IDs blocked. The store doesn't take over a reservation just because its owner can't be found, because a cluster-wide transaction's reservations can become visible a moment before its documents, so the owner may have just been created. To release them:
+
+- With the deleted user's or role's last known copy, call `UserManager.DeleteAsync` or `RoleManager.DeleteAsync`. When the document is already gone, the store releases the reservations that copy lists and that still point at its ID, unless the stamp value shows a newer user or role with that ID.
+- Without a copy, for example after `@expires` removed a user, call `RavenUserStore<TUser>.ReleaseReservationsOfRemovedUserAsync(userId)` or `RavenRoleStore<TRole, TUser>.ReleaseReservationsOfRemovedRoleAsync(roleId)` from a maintenance task. They check the document is gone, then scan the reservations for values pointing at that ID, so don't call them on every request. You can read a removed user's ID from its `emails/{email}` value.
+
+  ```csharp
+  var store = (RavenUserStore<ApplicationUser>)serviceProvider.GetRequiredService<IUserStore<ApplicationUser>>();
+  await store.ReleaseReservationsOfRemovedUserAsync("ApplicationUsers/1-A");
+  ```
+
+- Or delete the `emails/`, `usernames/`, `logins/`, `passkeys/` and `userstamps/` values, and the `roles/` and `rolestamps/` values, yourself.
+
+If you set `@expires` on user documents, plan for one of these, since expiry removes users outside the store.
 
 Lookups by email, user name, login and passkey also check the loaded user still has that value, so a reservation left stale by a change through a regular session never returns the wrong user.
 

@@ -70,14 +70,18 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
             return new List<string>();
         }
 
-        var ids = user.Roles.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var roles = await Session.LoadAsync<TRole>(ids, cancellationToken);
+        // One at a time, so a role whose ID the request session recorded as missing is still found.
+        var names = new List<string>();
+        foreach (var id in user.Roles.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var role = await Session.LoadIfExistsAsync<TRole>(id, cancellationToken);
+            if (role != null)
+            {
+                names.Add(role.Name ?? role.NormalizedName!);
+            }
+        }
 
-        return ids
-            .Select(id => roles.TryGetValue(id, out var role) ? role : null)
-            .Where(role => role != null)
-            .Select(role => role!.Name ?? role.NormalizedName!)
-            .ToList();
+        return names;
     }
 
     /// <inheritdoc />

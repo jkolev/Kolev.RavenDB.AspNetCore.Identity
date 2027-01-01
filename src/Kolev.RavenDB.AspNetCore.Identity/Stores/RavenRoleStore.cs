@@ -306,6 +306,13 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                 var stampReservation = await writeSession.Advanced.ClusterTransaction
                     .GetCompareExchangeValueAsync<string>(
                         Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId), cancellationToken);
+                if (stampReservation != null &&
+                    !string.Equals(stampReservation.Value, role.ConcurrencyStamp, StringComparison.Ordinal))
+                {
+                    // A newer role with this ID (perhaps one whose document isn't visible yet): release nothing.
+                    return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                }
+
                 if (stampReservation != null)
                 {
                     writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
@@ -326,9 +333,42 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             }
         }
 
-        await EvictFromRequestSessionAsync(roleId, cancellationToken);
-        await RemoveRoleFromUsersAsync(roleId, cancellationToken);
+        await EvictFromRequestSessionAsync(roleId, CancellationToken.None);
+        // The role is already deleted, so a cancelled request mustn't make this throw.
+        await RemoveRoleFromUsersAsync(roleId, CancellationToken.None);
         return IdentityResult.Success;
+    }
+
+    /// <summary>
+    /// Releases the name reservation and stamp value of a role whose document was removed outside the store, such as
+    /// in the Studio, when you don't have a copy of it, and removes its ID from users.
+    /// </summary>
+    /// <remarks>
+    /// Call it only for a role you know was removed: it scans every role name reservation. With a copy of the removed
+    /// role, <see cref="DeleteAsync"/> does the same without scanning.
+    /// </remarks>
+    /// <returns>The number of values released.</returns>
+    /// <exception cref="InvalidOperationException">The role still exists; delete it with <c>RoleManager.DeleteAsync</c>.</exception>
+    public virtual async Task<int> ReleaseReservationsOfRemovedRoleAsync(string roleId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleId);
+
+        using (var check = Store.OpenAsyncSession(DatabaseName))
+        {
+            if (await check.Advanced.ExistsAsync(roleId, cancellationToken))
+            {
+                throw new InvalidOperationException($"Role '{roleId}' still exists; delete it with RoleManager.DeleteAsync.");
+            }
+        }
+
+        var released = await ReservationCleanup.ReleaseAsync(Store, DatabaseName, roleId,
+            [Conventions.RoleNameReservationKeyPrefix], Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId),
+            cancellationToken);
+        _logger.LogInformation("Released {Count} values left by removed role {RoleId}", released, roleId);
+        await RemoveRoleFromUsersAsync(roleId, CancellationToken.None);
+        return released;
     }
 
     /// <inheritdoc />
@@ -503,7 +543,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                 token: cancellationToken);
             await operation.WaitForCompletionAsync(cancellationToken);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e)
         {
             _logger.LogWarning(e,
                 "Couldn't remove deleted role {RoleId} from users; they keep an ID no role will reuse", roleId);

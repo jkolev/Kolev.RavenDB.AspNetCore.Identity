@@ -71,7 +71,7 @@ public class UserStoreEmailReservationTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task ChangeEmail_MovesReservation_AndSyncsUserName()
+    public async Task ChangeEmail_MovesTheEmailReservation_AndLeavesTheUserNameAlone()
     {
         var id = await CreateUserAsync("alice@example.com");
 
@@ -88,12 +88,13 @@ public class UserStoreEmailReservationTests : IdentityTestBase
 
         Assert.Null(await ReservationFor("alice@example.com"));
         Assert.Equal(id, await ReservationFor("alice.new@example.com"));
-        Assert.Null(await UserNameReservationFor("alice@example.com"));
-        Assert.Equal(id, await UserNameReservationFor("alice.new@example.com"));
+        // The user name was the old email, but it only changes through SetUserNameAsync, which validates it.
+        Assert.Equal(id, await UserNameReservationFor("alice@example.com"));
+        Assert.Null(await UserNameReservationFor("alice.new@example.com"));
 
         var stored = await LoadFresh(id);
         Assert.Equal("alice.new@example.com", stored!.Email);
-        Assert.Equal("alice.new@example.com", stored.UserName);
+        Assert.Equal("alice@example.com", stored.UserName);
 
         await using var lookupScope = NewScope();
         var found = await Users(lookupScope).FindByEmailAsync("ALICE.NEW@EXAMPLE.COM");
