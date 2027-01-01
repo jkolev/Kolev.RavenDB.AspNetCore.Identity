@@ -24,7 +24,8 @@ public class RavenUserStore<TUser> :
     IUserAuthenticatorKeyStore<TUser>,
     IUserTwoFactorRecoveryCodeStore<TUser>,
     IUserAuthenticationTokenStore<TUser>,
-    IUserPasskeyStore<TUser>
+    IUserPasskeyStore<TUser>,
+    IQueryableUserStore<TUser>
     where TUser : RavenIdentityUser, new()
 {
     private bool _disposed;
@@ -43,6 +44,22 @@ public class RavenUserStore<TUser> :
     /// Describes errors returned in <see cref="IdentityResult"/>s.
     /// </summary>
     public IdentityErrorDescriber ErrorDescriber { get; set; }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// A RavenDB query on the request session, served by an auto index, so a user created, changed or deleted moments
+    /// ago may be missing or out of date. Enumerate it with the async helpers in <c>Raven.Client.Documents</c>, such
+    /// as <c>ToListAsync</c>; synchronous enumeration isn't supported on an async session. The server caps results
+    /// that aren't paged, so page with <c>Skip</c> and <c>Take</c>.
+    /// </remarks>
+    public virtual IQueryable<TUser> Users
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _session.Query<TUser>();
+        }
+    }
 
     /// <summary>The request session, used for reads.</summary>
     protected IAsyncDocumentSession Session => _session;
