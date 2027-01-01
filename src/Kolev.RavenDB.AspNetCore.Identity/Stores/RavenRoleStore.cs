@@ -446,8 +446,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     }
 
     /// <summary>False for names whose reservation key RavenDB would reject in a cluster-wide transaction.</summary>
-    private static bool IsValidName(string normalizedName) =>
-        !normalizedName.EndsWith('/') && !normalizedName.EndsWith('|');
+    private static bool IsValidName(string normalizedName) => Conventions.CanReserve(normalizedName);
 
     private static bool IsConcurrencyConflict(Exception e) =>
         e is ConcurrencyException or ClusterTransactionConcurrencyException;
