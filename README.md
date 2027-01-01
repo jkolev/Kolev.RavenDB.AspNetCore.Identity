@@ -7,11 +7,11 @@ ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManage
 
 Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
 
-> **Status: pre-release (0.x).** The user store is complete for password, email, lockout, external login, claims, role and two-factor authentication flows. Authentication tokens aren't implemented yet; see [Limitations](#limitations).
+> **Status: pre-release (0.x).** The stores cover password, email, lockout, external login, claims, roles, two-factor authentication and authentication tokens. Passkeys and the queryable user store aren't implemented yet; see [Limitations](#limitations).
 
 ## Features
 
-- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore` and `IUserTwoFactorRecoveryCodeStore`.
+- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore` and `IUserAuthenticationTokenStore`.
 - `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, `IRoleClaimStore` and `IQueryableRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
 - Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
 - Lookups by email, user name and login read the reservation directly, so they never see a stale index.
@@ -133,6 +133,12 @@ What's stored on the user document, all saved through `UpdateAsync` with its con
 
 The email and phone providers derive their codes from the security stamp, so they store nothing extra.
 
+## Authentication tokens
+
+Tokens set with `UserManager.SetAuthenticationTokenAsync` are stored in the user's `Tokens` list and saved through `UpdateAsync`, so a stale copy gets `ConcurrencyFailure`. A token is identified by its login provider and name, compared exactly. Setting it again replaces its value, and setting it to `null` keeps the token with a null value, as in EF Core Identity. With `SaveTokens` on, `SignInManager.UpdateExternalAuthenticationTokensAsync` stores an external provider's access and refresh tokens this way.
+
+Token values are stored in plain text, as in EF Core Identity. If you keep long-lived refresh tokens, consider encrypting them before you set them, or protecting the database at rest.
+
 ## Document IDs
 
 IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
@@ -156,7 +162,8 @@ Role data saved by earlier builds of this store is **not** read. Those builds ga
 ## Limitations
 
 - `GetUsersInRoleAsync` and `RoleManager.Roles` use indexes, so very recent changes may be missing.
-- **Authentication tokens:** `IUserAuthenticationTokenStore` isn't implemented.
+- **Passkeys:** `IUserPasskeyStore`, added in .NET 10, isn't implemented, so `SignInManager` passkey sign-in isn't available.
+- `IQueryableUserStore` isn't implemented, so `UserManager.Users` isn't available.
 - `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.
 
 ## Building and testing
