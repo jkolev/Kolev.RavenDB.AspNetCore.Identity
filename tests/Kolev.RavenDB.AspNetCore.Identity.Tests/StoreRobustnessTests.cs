@@ -184,40 +184,49 @@ public class StoreRobustnessTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task CreateUser_WhoseReservationsBelongToAUserDeletedOutsideTheStore_TakesThemOver()
+    public async Task UserDeletedOutsideTheStore_BlocksItsValuesUntilDeleteAsyncReleasesThem()
     {
         var oldId = await CreateUserAsync("alice@example.com", userName: "alice");
+        TestUser lastCopy;
         await using (var scope = NewScope())
         {
             var users = Users(scope);
-            AssertSucceeded(await users.AddLoginAsync((await users.FindByIdAsync(oldId))!,
-                new UserLoginInfo("Google", "google-key", "Google")));
+            lastCopy = (await users.FindByIdAsync(oldId))!;
+            AssertSucceeded(await users.AddLoginAsync(lastCopy, new UserLoginInfo("Google", "google-key", "Google")));
         }
 
         await DeleteOutsideTheStoreAsync(oldId);
 
-        string newId;
+        // A reservation whose user can't be found isn't taken over: that user may have been created a moment ago.
+        await using (var scope = NewScope())
+        {
+            var result = await Users(scope).CreateAsync(new TestUser { Email = "alice@example.com", UserName = "alice" });
+            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateEmail));
+        }
+
+        await using (var scope = NewScope())
+        {
+            AssertSucceeded(await Users(scope).DeleteAsync(lastCopy));
+        }
+
+        Assert.Null(await ReservationFor("alice@example.com"));
+        Assert.Null(await UserNameReservationFor("alice"));
+        Assert.Null(await CompareExchangeValueOf(Conventions.ConcurrencyStampCompareExchangeKeyFor(oldId)));
+
+        // Everything is free again, including the ID.
         await using (var scope = NewScope())
         {
             var users = Users(scope);
-            var user = new TestUser { Email = "alice@example.com", UserName = "alice" };
+            var user = new TestUser { Id = oldId, Email = "alice@example.com", UserName = "alice" };
             AssertSucceeded(await users.CreateAsync(user));
             AssertSucceeded(await users.AddLoginAsync(user, new UserLoginInfo("Google", "google-key", "Google")));
-            newId = user.Id!;
         }
 
-        Assert.NotEqual(oldId, newId);
-        Assert.Equal(newId, await ReservationFor("alice@example.com"));
-        Assert.Equal(newId, await UserNameReservationFor("alice"));
-
-        await using (var scope = NewScope())
-        {
-            Assert.Equal(newId, (await Users(scope).FindByLoginAsync("Google", "google-key"))?.Id);
-        }
+        Assert.Equal(oldId, await ReservationFor("alice@example.com"));
     }
 
     [Fact]
-    public async Task ChangeEmail_ToOneReservedByAUserDeletedOutsideTheStore_TakesItOver()
+    public async Task ChangeEmail_ToOneReservedByAUserDeletedOutsideTheStore_ReturnsDuplicateEmail()
     {
         var oldId = await CreateUserAsync("alice@example.com", userName: "alice");
         var bobId = await CreateUserAsync("bob@example.com", userName: "bob");
@@ -226,11 +235,11 @@ public class StoreRobustnessTests : IdentityTestBase
         await using (var scope = NewScope())
         {
             var users = Users(scope);
-            AssertSucceeded(await users.SetEmailAsync((await users.FindByIdAsync(bobId))!, "alice@example.com"));
+            var result = await users.SetEmailAsync((await users.FindByIdAsync(bobId))!, "alice@example.com");
+            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateEmail));
         }
 
-        Assert.Equal(bobId, await ReservationFor("alice@example.com"));
-        Assert.Null(await ReservationFor("bob@example.com"));
+        Assert.Equal(oldId, await ReservationFor("alice@example.com"));
     }
 
     [Fact]
@@ -246,51 +255,135 @@ public class StoreRobustnessTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task CreateRole_WhoseNameBelongsToARoleDeletedOutsideTheStore_TakesItOver()
+    public async Task RoleDeletedOutsideTheStore_BlocksItsNameUntilDeleteAsyncReleasesIt()
     {
-        string oldId;
+        TestRole lastCopy;
         await using (var scope = NewScope())
         {
-            var role = new TestRole { Name = "Admin" };
-            AssertSucceeded(await Roles(scope).CreateAsync(role));
-            oldId = role.Id!;
+            lastCopy = new TestRole { Name = "Admin" };
+            AssertSucceeded(await Roles(scope).CreateAsync(lastCopy));
         }
 
-        await DeleteOutsideTheStoreAsync(oldId);
+        await DeleteOutsideTheStoreAsync(lastCopy.Id!);
+
+        await using (var scope = NewScope())
+        {
+            var result = await UserStoreRoles(scope).CreateAsync(
+                new TestRole { Name = "Admin", NormalizedName = "ADMIN" }, CancellationToken.None);
+            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateRoleName));
+
+            var rename = new TestRole { Name = "Editor" };
+            AssertSucceeded(await Roles(scope).CreateAsync(rename));
+            await Roles(scope).SetRoleNameAsync(rename, "Admin");
+            var renamed = await UserStoreRoles(scope).UpdateAsync(rename, CancellationToken.None);
+            Assert.Contains(renamed.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateRoleName));
+        }
+
+        await using (var scope = NewScope())
+        {
+            AssertSucceeded(await Roles(scope).DeleteAsync(lastCopy));
+        }
 
         await using (var scope = NewScope())
         {
             var role = new TestRole { Name = "Admin" };
             AssertSucceeded(await Roles(scope).CreateAsync(role));
-            Assert.Equal(role.Id, await CompareExchangeValueOf(Conventions.RoleNameCompareExchangeKeyFor("ADMIN")));
             Assert.Equal(role.Id, (await Roles(scope).FindByNameAsync("ADMIN"))?.Id);
         }
     }
 
+    private static IRoleStore<TestRole> UserStoreRoles(AsyncServiceScope scope) =>
+        scope.ServiceProvider.GetRequiredService<IRoleStore<TestRole>>();
+
     [Fact]
-    public async Task RenameRole_ToANameOfARoleDeletedOutsideTheStore_TakesItOver()
+    public async Task Lookups_AfterAPlainMissInTheSameRequest_FindAUserCreatedWithThatId()
     {
-        string oldId, editorId;
+        await using var scope = NewScope();
+        // Some other code in the request loads the ID first, so the session records it as missing.
+        Assert.Null(await RequestSession(scope).LoadAsync<TestUser>("TestUsers/alice"));
+
+        var users = Users(scope);
+        AssertSucceeded(await users.CreateAsync(
+            new TestUser { Id = "TestUsers/alice", Email = "alice@example.com", UserName = "alice" }));
+
+        Assert.Equal("TestUsers/alice", (await users.FindByIdAsync("TestUsers/alice"))?.Id);
+        Assert.Equal("TestUsers/alice", (await users.FindByEmailAsync("alice@example.com"))?.Id);
+        Assert.Equal("TestUsers/alice", (await users.FindByNameAsync("alice"))?.Id);
+    }
+
+    [Fact]
+    public async Task FindByLogin_AfterTheLoginWasRemovedThroughARegularSession_ReturnsNull()
+    {
+        var id = await CreateUserAsync("alice@example.com");
         await using (var scope = NewScope())
         {
-            var admin = new TestRole { Name = "Admin" };
-            var editor = new TestRole { Name = "Editor" };
-            AssertSucceeded(await Roles(scope).CreateAsync(admin));
-            AssertSucceeded(await Roles(scope).CreateAsync(editor));
-            (oldId, editorId) = (admin.Id!, editor.Id!);
+            var users = Users(scope);
+            AssertSucceeded(await users.AddLoginAsync((await users.FindByIdAsync(id))!,
+                new UserLoginInfo("Google", "google-key", "Google")));
         }
 
-        await DeleteOutsideTheStoreAsync(oldId);
+        // The app unlinks the login without the store, so the logins/ reservation still names the user.
+        await Store.Operations.SendAsync(new PatchOperation(id, null, new PatchRequest { Script = "this.Logins = [];" }));
 
         await using (var scope = NewScope())
         {
-            var roles = Roles(scope);
-            var editor = (await roles.FindByIdAsync(editorId))!;
-            await roles.SetRoleNameAsync(editor, "Admin");
-            AssertSucceeded(await roles.UpdateAsync(editor));
+            Assert.Null(await Users(scope).FindByLoginAsync("Google", "google-key"));
+        }
+    }
+
+    [Fact]
+    public async Task FindByEmailOrName_AfterAChangeThroughARegularSession_DoesNotReturnTheUserForTheOldValue()
+    {
+        var id = await CreateUserAsync("alice@example.com", userName: "alice");
+        await Store.Operations.SendAsync(new PatchOperation(id, null,
+            new PatchRequest { Script = "this.Email = 'alice2@example.com'; this.UserName = 'alice2';" }));
+
+        await using var scope = NewScope();
+        var users = Users(scope);
+        Assert.Null(await users.FindByEmailAsync("alice@example.com"));
+        Assert.Null(await users.FindByNameAsync("alice"));
+    }
+
+    /// <summary>Throws after the server commits, like a timeout on a save that went through.</summary>
+    private sealed class FailAfterCommitRoleStore(IAsyncDocumentSession session)
+        : RavenRoleStore<TestRole, TestUser>(session, NullLogger<RavenRoleStore<TestRole, TestUser>>.Instance)
+    {
+        protected override IAsyncDocumentSession OpenClusterWideSession()
+        {
+            var writeSession = base.OpenClusterWideSession();
+            writeSession.Advanced.OnAfterSaveChanges += (_, _) =>
+                throw new TimeoutException("Simulated timeout after commit");
+            return writeSession;
+        }
+    }
+
+    [Fact]
+    public async Task UpdateRole_FailingAfterCommit_EvictsTheRequestSessionsCopy()
+    {
+        string id;
+        await using (var scope = NewScope())
+        {
+            var role = new TestRole { Name = "Admin" };
+            AssertSucceeded(await Roles(scope).CreateAsync(role));
+            id = role.Id!;
         }
 
-        Assert.Equal(editorId, await CompareExchangeValueOf(Conventions.RoleNameCompareExchangeKeyFor("ADMIN")));
+        await using (var scope = NewScope())
+        {
+            var store = new FailAfterCommitRoleStore(RequestSession(scope));
+            var role = (await store.FindByIdAsync(id, CancellationToken.None))!;
+            Assert.True(RequestSession(scope).Advanced.IsLoaded(id));
+            role.Name = "Editors";
+            role.NormalizedName = "EDITORS";
+
+            await Assert.ThrowsAsync<TimeoutException>(() => store.UpdateAsync(role, CancellationToken.None));
+
+            // A request-end SaveChanges can't write the renamed role without its reservation.
+            Assert.False(RequestSession(scope).Advanced.IsLoaded(id));
+            await RequestSession(scope).SaveChangesAsync();
+        }
+
+        Assert.Equal(id, await CompareExchangeValueOf(Conventions.RoleNameCompareExchangeKeyFor("EDITORS")));
     }
 
     [Fact]
