@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Raven.Client.Documents;
@@ -88,6 +89,26 @@ public abstract class IdentityTestBase : RavenTestDriver
 
     protected static IAsyncDocumentSession RequestSession(AsyncServiceScope scope) =>
         scope.ServiceProvider.GetRequiredService<IAsyncDocumentSession>();
+
+    /// <summary>Gives the scope an HTTP request carrying <paramref name="cookie"/>, as a browser would send it.</summary>
+    protected static HttpContext HttpContextFor(AsyncServiceScope scope, string? cookie = null)
+    {
+        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("localhost");
+        context.Request.Headers.Origin = "https://localhost";
+        if (cookie != null)
+        {
+            context.Request.Headers.Cookie = cookie;
+        }
+
+        scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext = context;
+        return context;
+    }
+
+    /// <summary>The cookies the response set, as a request's Cookie header.</summary>
+    protected static string CookiesSetBy(HttpContext context) =>
+        string.Join("; ", context.Response.Headers.SetCookie.Select(c => c!.Split(';')[0]));
 
     protected async Task<string> CreateUserAsync(string email, string? userName = null, string? password = null)
     {

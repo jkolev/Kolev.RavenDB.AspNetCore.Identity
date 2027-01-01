@@ -23,7 +23,8 @@ public class RavenUserStore<TUser> :
     IUserTwoFactorStore<TUser>,
     IUserAuthenticatorKeyStore<TUser>,
     IUserTwoFactorRecoveryCodeStore<TUser>,
-    IUserAuthenticationTokenStore<TUser>
+    IUserAuthenticationTokenStore<TUser>,
+    IUserPasskeyStore<TUser>
     where TUser : RavenIdentityUser, new()
 {
     private bool _disposed;
@@ -81,9 +82,21 @@ public class RavenUserStore<TUser> :
     /// <summary>The error code returned when creating a user whose preset ID is already taken.</summary>
     public const string DuplicateUserIdCode = "DuplicateUserId";
 
+    /// <summary>
+    /// The error code returned when a user is saved with a passkey whose credential ID another user already has.
+    /// </summary>
+    public const string DuplicatePasskeyCode = "DuplicatePasskey";
+
+    /// <summary>The error returned for a passkey that belongs to another user.</summary>
+    protected virtual IdentityError DuplicatePasskey() => new()
+    {
+        Code = DuplicatePasskeyCode,
+        Description = "This passkey is already registered to another user."
+    };
+
     /// <inheritdoc />
     /// <remarks>
-    /// Saves the user and its email, user name and login reservations in one cluster-wide transaction. A user
+    /// Saves the user and its email, user name, login and passkey reservations in one cluster-wide transaction. A user
     /// without an email address gets no email reservation. If <see cref="RavenIdentityUser.Id"/> is already set,
     /// it is used as the document ID and must not belong to an existing document.
     /// </remarks>
@@ -102,6 +115,7 @@ public class RavenUserStore<TUser> :
         var emailKey = email is { } normalized ? Conventions.CompareExchangeKeyFor(normalized.Value) : null;
         var userNameKey = Conventions.UserNameCompareExchangeKeyFor(userName);
         var loginKeys = LoginKeysFor(user);
+        var passkeyKeys = PasskeyKeysFor(user);
 
         var candidates = new List<(string Key, IdentityError Error)>();
         if (emailKey != null)
@@ -111,6 +125,7 @@ public class RavenUserStore<TUser> :
 
         candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(userName)));
         candidates.AddRange(loginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
+        candidates.AddRange(passkeyKeys.Select(k => (k, DuplicatePasskey())));
 
         using var writeSession = OpenClusterWideSession();
 
@@ -315,46 +330,21 @@ public class RavenUserStore<TUser> :
                 user.Id, cancellationToken);
         }
 
-        // Reserve current logins (backfilling legacy ones) and release removed ones.
-        var storedLoginKeys = LoginKeysFor(stored);
-        var currentLoginKeys = LoginKeysFor(user);
-        var addedLoginKeys = currentLoginKeys.Except(storedLoginKeys).ToArray();
-
-        if (currentLoginKeys.Length > 0)
+        // Reserve current logins and passkeys (backfilling legacy logins) and release removed ones.
+        var addedLoginKeys = LoginKeysFor(user).Except(LoginKeysFor(stored)).ToArray();
+        var addedPasskeyKeys = PasskeyKeysFor(user).Except(PasskeyKeysFor(stored)).ToArray();
+        if (!await SyncReservationsAsync(writeSession, user.Id, LoginKeysFor(stored), LoginKeysFor(user), "login",
+                cancellationToken))
         {
-            var loginReservations = await writeSession.Advanced.ClusterTransaction
-                .GetCompareExchangeValuesAsync<string>(currentLoginKeys, cancellationToken);
-
-            foreach (var loginKey in currentLoginKeys)
-            {
-                loginReservations.TryGetValue(loginKey, out var loginReservation);
-                if (loginReservation == null)
-                {
-                    writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(loginKey, user.Id);
-                }
-                else if (string.IsNullOrEmpty(loginReservation.Value))
-                {
-                    loginReservation.Value = user.Id;
-                }
-                else if (loginReservation.Value != user.Id)
-                {
-                    if (addedLoginKeys.Contains(loginKey))
-                    {
-                        user.UserName = previousUserName;
-                        return IdentityResult.Failed(ErrorDescriber.LoginAlreadyAssociated());
-                    }
-
-                    // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
-                    _logger.LogWarning(
-                        "User {UserId} shares login reservation {CompareExchangeKey} with {OwnerId}; this duplicate predates login reservations",
-                        user.Id, loginKey, loginReservation.Value);
-                }
-            }
+            user.UserName = previousUserName;
+            return IdentityResult.Failed(ErrorDescriber.LoginAlreadyAssociated());
         }
 
-        foreach (var removedLoginKey in storedLoginKeys.Except(currentLoginKeys))
+        if (!await SyncReservationsAsync(writeSession, user.Id, PasskeyKeysFor(stored), PasskeyKeysFor(user),
+                "passkey", cancellationToken))
         {
-            await DeleteOwnedReservationAsync(writeSession, removedLoginKey, user.Id, cancellationToken);
+            user.UserName = previousUserName;
+            return IdentityResult.Failed(DuplicatePasskey());
         }
 
         user.ConcurrencyStamp = Guid.NewGuid().ToString();
@@ -401,6 +391,7 @@ public class RavenUserStore<TUser> :
             }
 
             candidates.AddRange(addedLoginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
+            candidates.AddRange(addedPasskeyKeys.Select(k => (k, DuplicatePasskey())));
 
             return await DescribeReservationConflictAsync(user.Id, cancellationToken, candidates.ToArray());
         }
@@ -443,9 +434,9 @@ public class RavenUserStore<TUser> :
                 user.Id, cancellationToken);
         }
 
-        foreach (var loginKey in LoginKeysFor(stored))
+        foreach (var key in LoginKeysFor(stored).Concat(PasskeyKeysFor(stored)))
         {
-            await DeleteOwnedReservationAsync(writeSession, loginKey, user.Id, cancellationToken);
+            await DeleteOwnedReservationAsync(writeSession, key, user.Id, cancellationToken);
         }
 
         // Deleting by index makes the delete fail if an update commits first.
@@ -690,6 +681,58 @@ public class RavenUserStore<TUser> :
             .Distinct()
             .ToArray();
 
+    private static string[] PasskeyKeysFor(TUser user) =>
+        (user.Passkeys ?? [])
+            .Select(p => Conventions.PasskeyCompareExchangeKeyFor(p.CredentialId))
+            .Distinct()
+            .ToArray();
+
+    /// <summary>
+    /// Reserves <paramref name="currentKeys"/> for the user (claiming empty placeholders) and releases the stored
+    /// keys no longer in use. Returns false if a newly added key belongs to another user.
+    /// </summary>
+    private async Task<bool> SyncReservationsAsync(IAsyncDocumentSession writeSession, string userId,
+        string[] storedKeys, string[] currentKeys, string kind, CancellationToken cancellationToken)
+    {
+        if (currentKeys.Length > 0)
+        {
+            var reservations = await writeSession.Advanced.ClusterTransaction
+                .GetCompareExchangeValuesAsync<string>(currentKeys, cancellationToken);
+
+            foreach (var key in currentKeys)
+            {
+                reservations.TryGetValue(key, out var reservation);
+                if (reservation == null)
+                {
+                    writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, userId);
+                }
+                else if (string.IsNullOrEmpty(reservation.Value))
+                {
+                    reservation.Value = userId;
+                }
+                else if (reservation.Value != userId)
+                {
+                    if (!storedKeys.Contains(key))
+                    {
+                        return false;
+                    }
+
+                    // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
+                    _logger.LogWarning(
+                        "User {UserId} shares {Kind} reservation {CompareExchangeKey} with {OwnerId}; this duplicate predates {Kind} reservations",
+                        userId, kind, key, reservation.Value, kind);
+                }
+            }
+        }
+
+        foreach (var removedKey in storedKeys.Except(currentKeys))
+        {
+            await DeleteOwnedReservationAsync(writeSession, removedKey, userId, cancellationToken);
+        }
+
+        return true;
+    }
+
     public virtual Task SetSecurityStampAsync(TUser user, string stamp, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
@@ -873,6 +916,79 @@ public class RavenUserStore<TUser> :
     private static bool IsToken(IdentityUserAuthToken token, string loginProvider, string name) =>
         string.Equals(token.LoginProvider, loginProvider, StringComparison.Ordinal) &&
         string.Equals(token.Name, name, StringComparison.Ordinal);
+
+    // Passkeys. Like the other setters, these change the user in memory; UserManager then saves it with
+    // UpdateAsync, which reserves added credential IDs and releases removed ones.
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Replaces the passkey with the same credential ID, or adds it. Saving a user with a credential ID that another
+    /// user has fails with <see cref="DuplicatePasskeyCode"/>.
+    /// </remarks>
+    public virtual Task AddOrUpdatePasskeyAsync(TUser user, UserPasskeyInfo passkey,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(passkey);
+
+        user.Passkeys ??= [];
+        var stored = RavenIdentityUserPasskey.FromInfo(passkey);
+        var index = user.Passkeys.FindIndex(p => p.Matches(passkey.CredentialId));
+        if (index < 0)
+        {
+            user.Passkeys.Add(stored);
+        }
+        else
+        {
+            user.Passkeys[index] = stored;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<IList<UserPasskeyInfo>> GetPasskeysAsync(TUser user, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        return Task.FromResult<IList<UserPasskeyInfo>>((user.Passkeys ?? []).Select(p => p.ToInfo()).ToList());
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Reads the <c>passkeys/</c> reservation, then loads the user, so it never sees a stale index.</remarks>
+    public virtual async Task<TUser?> FindByPasskeyIdAsync(byte[] credentialId, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposedOrCancelled(cancellationToken);
+        ArgumentNullException.ThrowIfNull(credentialId);
+
+        var reservation = await _session.Advanced.DocumentStore.Operations
+            .ForDatabase(DatabaseName)
+            .SendAsync(new GetCompareExchangeValueOperation<string>(
+                Conventions.PasskeyCompareExchangeKeyFor(credentialId)), token: cancellationToken);
+        if (reservation == null || string.IsNullOrEmpty(reservation.Value))
+        {
+            return null;
+        }
+
+        var user = await _session.LoadAsync<TUser>(reservation.Value, cancellationToken);
+        // The reservation and the user are saved together, but check anyway, as a passkey must never sign in the
+        // wrong user.
+        return user?.Passkeys?.Any(p => p.Matches(credentialId)) == true ? user : null;
+    }
+
+    public virtual Task<UserPasskeyInfo?> FindPasskeyAsync(TUser user, byte[] credentialId,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(credentialId);
+        return Task.FromResult(user.Passkeys?.FirstOrDefault(p => p.Matches(credentialId))?.ToInfo());
+    }
+
+    public virtual Task RemovePasskeyAsync(TUser user, byte[] credentialId, CancellationToken cancellationToken)
+    {
+        ThrowIfNullDisposedCancelled(user, cancellationToken);
+        ArgumentNullException.ThrowIfNull(credentialId);
+        user.Passkeys?.RemoveAll(p => p.Matches(credentialId));
+        return Task.CompletedTask;
+    }
 
     protected void ThrowIfNullDisposedCancelled(TUser user, CancellationToken token)
     {

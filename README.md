@@ -7,14 +7,14 @@ ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManage
 
 Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
 
-> **Status: pre-release (0.x).** The stores cover password, email, lockout, external login, claims, roles, two-factor authentication and authentication tokens. Passkeys and the queryable user store aren't implemented yet; see [Limitations](#limitations).
+> **Status: pre-release (0.x).** The stores cover password, email, lockout, external login, claims, roles, two-factor authentication, authentication tokens and passkeys. The queryable user store isn't implemented yet; see [Limitations](#limitations).
 
 ## Features
 
-- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore` and `IUserAuthenticationTokenStore`.
+- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`, `IUserAuthenticationTokenStore` and `IUserPasskeyStore`.
 - `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, `IRoleClaimStore` and `IQueryableRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
-- Cluster-wide uniqueness for emails, user names and external logins, saved atomically with the user.
-- Lookups by email, user name and login read the reservation directly, so they never see a stale index.
+- Cluster-wide uniqueness for emails, user names, external logins and passkeys, saved atomically with the user.
+- Lookups by email, user name, login and passkey read the reservation directly, so they never see a stale index.
 - Optimistic concurrency through `ConcurrencyStamp`: a stale update or delete returns `ConcurrencyFailure`.
 - Extend `RavenIdentityUser` with your own properties.
 - Depends only on `Microsoft.Extensions.Identity.Core`, so it also works in worker services and console tools, not just ASP.NET Core apps.
@@ -79,19 +79,20 @@ See [`samples/BlazorServerExample`](samples/BlazorServerExample) for a complete 
 | Email | `emails/{email-lowercase}` |
 | User name | `usernames/{username-lowercase}` |
 | External login | `logins/{sha256 of provider and key}` |
+| Passkey | `passkeys/{sha256 of the credential ID}` |
 | Concurrency stamp | `userstamps/{user-id-lowercase}` |
 | Role name | `roles/{normalized-role-name-lowercase}` |
 | Role concurrency stamp | `rolestamps/{role-id-lowercase}` |
 
-Each reservation's value is the owning user's or role's ID; a `userstamps/` or `rolestamps/` value is the current `ConcurrencyStamp`. Login keys are hashed because provider keys are case-sensitive and compare/exchange keys aren't.
+Each reservation's value is the owning user's or role's ID; a `userstamps/` or `rolestamps/` value is the current `ConcurrencyStamp`. Login and passkey keys are hashed because provider keys and credential IDs are case-sensitive (credential IDs are binary) and compare/exchange keys aren't.
 
-- **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName` or `LoginAlreadyAssociated`, and nothing is written. A user without an email address gets no email reservation. If you set the user's `Id` before creating it and that ID is taken, the result is `DuplicateUserId`.
-- **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and releases removed ones, all in one transaction.
+- **Create** stores the user and all of its reservations in one cluster-wide transaction. If a key is taken, the result is `DuplicateEmail`, `DuplicateUserName`, `LoginAlreadyAssociated` or `DuplicatePasskey`, and nothing is written. A user without an email address gets no email reservation. If you set the user's `Id` before creating it and that ID is taken, the result is `DuplicateUserId`.
+- **Update** checks `ConcurrencyStamp` and replaces the `userstamps/` value, moves reservations whose value changed, reserves added logins and passkeys and releases removed ones, all in one transaction.
 - **Delete** removes the user and its reservations together.
 
 Atomic document guards are turned off for these sessions, so your app can still save user documents through regular sessions. Reservations and the `userstamps/` value cover what the guards would protect: the transaction only commits if that value hasn't changed since it was read, so of two updates based on the same copy, the second fails with `ConcurrencyFailure`. Users saved before `userstamps/` values existed get one on their next update. Writes made through a regular session aren't checked against it, so a later update through the store, based on a copy loaded before that write, can overwrite it.
 
-If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/` and `userstamps/` values too. Otherwise that email, user name and those logins stay blocked. The same goes for roles and their `roles/` and `rolestamps/` values, or call `RoleManager.DeleteAsync` with the deleted role to release them.
+If you delete users outside the store, for example from an admin tool, delete their `emails/`, `usernames/`, `logins/`, `passkeys/` and `userstamps/` values too. Otherwise that email, user name and those logins and passkeys stay blocked. The same goes for roles and their `roles/` and `rolestamps/` values, or call `RoleManager.DeleteAsync` with the deleted role to release them.
 
 ## Roles
 
@@ -139,6 +140,13 @@ Tokens set with `UserManager.SetAuthenticationTokenAsync` are stored in the user
 
 Token values are stored in plain text, as in EF Core Identity. If you keep long-lived refresh tokens, consider encrypting them before you set them, or protecting the database at rest.
 
+## Passkeys
+
+Passkeys (WebAuthn credentials, new in .NET 10) work with `SignInManager`'s passkey methods: `MakePasskeyCreationOptionsAsync` and `PerformPasskeyAttestationAsync` to register one, then `UserManager.AddOrUpdatePasskeyAsync` to save it, and `MakePasskeyRequestOptionsAsync` with `PasskeySignInAsync` to sign in.
+
+- Passkeys are stored in the user's `Passkeys` list, with byte arrays as Base64, and saved through `UpdateAsync` with its concurrency check. Adding a passkey with a credential ID the user already has replaces it, which is how `SignInManager` saves the new signature counter after each sign-in.
+- Each credential ID is reserved with a `passkeys/` key saved in the same transaction, so `FindByPasskeyIdAsync` never sees a stale index, and a credential ID can belong to only one user: saving it on a second user fails with `DuplicatePasskey` (`RavenUserStore<TUser>.DuplicatePasskeyCode`), as the WebAuthn spec asks. Removing a passkey or deleting the user releases the key.
+
 ## Document IDs
 
 IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
@@ -162,7 +170,6 @@ Role data saved by earlier builds of this store is **not** read. Those builds ga
 ## Limitations
 
 - `GetUsersInRoleAsync` and `RoleManager.Roles` use indexes, so very recent changes may be missing.
-- **Passkeys:** `IUserPasskeyStore`, added in .NET 10, isn't implemented, so `SignInManager` passkey sign-in isn't available.
 - `IQueryableUserStore` isn't implemented, so `UserManager.Users` isn't available.
 - `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.
 
