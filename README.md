@@ -7,11 +7,11 @@ ASP.NET Core Identity stores for [RavenDB](https://ravendb.net). Use `UserManage
 
 Email addresses, user names and external logins are kept unique across the cluster with compare/exchange reservations. Each reservation is saved in the same cluster-wide transaction as the user document, so a failure never leaves a stray reservation behind.
 
-> **Status: pre-release (0.x).** The stores cover password, email, lockout, external login, claims, roles, two-factor authentication, authentication tokens and passkeys. The queryable user store isn't implemented yet; see [Limitations](#limitations).
+> **Status: pre-release (0.x).** The stores implement every ASP.NET Core Identity store interface: password, email, lockout, external login, claims, roles, two-factor authentication, authentication tokens, passkeys and the queryable user and role stores. See [Limitations](#limitations) for what depends on indexes.
 
 ## Features
 
-- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`, `IUserAuthenticationTokenStore` and `IUserPasskeyStore`.
+- `RavenUserStore<TUser>` implements `IUserStore`, `IUserPasswordStore`, `IUserEmailStore`, `IUserLockoutStore`, `IUserLoginStore`, `IUserPhoneNumberStore`, `IUserSecurityStampStore`, `IUserClaimStore`, `IUserTwoFactorStore`, `IUserAuthenticatorKeyStore`, `IUserTwoFactorRecoveryCodeStore`, `IUserAuthenticationTokenStore`, `IUserPasskeyStore` and `IQueryableUserStore`.
 - `RavenRoleStore<TRole, TUser>` implements `IRoleStore`, `IRoleClaimStore` and `IQueryableRoleStore`, and `RavenUserStore<TUser, TRole>` adds `IUserRoleStore` for role membership.
 - Cluster-wide uniqueness for emails, user names, external logins and passkeys, saved atomically with the user.
 - Lookups by email, user name, login and passkey read the reservation directly, so they never see a stale index.
@@ -147,6 +147,18 @@ Passkeys (WebAuthn credentials, new in .NET 10) work with `SignInManager`'s pass
 - Passkeys are stored in the user's `Passkeys` list, with byte arrays as Base64, and saved through `UpdateAsync` with its concurrency check. Adding a passkey with a credential ID the user already has replaces it, which is how `SignInManager` saves the new signature counter after each sign-in.
 - Each credential ID is reserved with a `passkeys/` key saved in the same transaction, so `FindByPasskeyIdAsync` never sees a stale index, and a credential ID can belong to only one user: saving it on a second user fails with `DuplicatePasskey` (`RavenUserStore<TUser>.DuplicatePasskeyCode`), as the WebAuthn spec asks. Removing a passkey or deleting the user releases the key.
 
+## Querying users
+
+`UserManager.Users` is a RavenDB query on the request session, like `RoleManager.Roles`. Enumerate it with the async helpers from `Raven.Client.Documents`, such as `ToListAsync`; calling `ToList()` throws `NotSupportedException` because the session is async. It's served by an auto index, so a user created, changed or deleted moments ago may be missing or out of date. Page with `Skip` and `Take`, because the server caps unpaged results.
+
+```csharp
+using Raven.Client.Documents;
+
+var page = await userManager.Users.OrderBy(u => u.Email).Skip(0).Take(50).ToListAsync();
+```
+
+To look up one user, use `FindByEmailAsync`, `FindByNameAsync` or `FindByIdAsync` instead: they read the reservation or the document directly and never see a stale index.
+
 ## Document IDs
 
 IDs come from your RavenDB conventions. The default HiLo IDs (`ApplicationUsers/1-A`) work well. To customize them, register a convention before initializing the store:
@@ -169,9 +181,7 @@ Role data saved by earlier builds of this store is **not** read. Those builds ga
 
 ## Limitations
 
-- `GetUsersInRoleAsync` and `RoleManager.Roles` use indexes, so very recent changes may be missing.
-- `IQueryableUserStore` isn't implemented, so `UserManager.Users` isn't available.
-- `GetUsersForClaimAsync` uses an index, so very recent changes may be missing.
+- `GetUsersInRoleAsync`, `GetUsersForClaimAsync`, `UserManager.Users` and `RoleManager.Roles` use indexes, so very recent changes may be missing. Every other lookup reads a reservation or a document directly.
 
 ## Building and testing
 
