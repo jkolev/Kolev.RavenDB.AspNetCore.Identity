@@ -37,6 +37,7 @@ public static class IdentityBuilderExtensions
         {
 #pragma warning disable CS0618 // Kept so existing configuration still binds.
             opts.UseStaticIndexes = options.UseStaticIndexes;
+            opts.AutoSaveChanges = options.AutoSaveChanges;
 #pragma warning restore CS0618
         });
 
@@ -67,6 +68,7 @@ public static class IdentityBuilderExtensions
         {
 #pragma warning disable CS0618 // Kept so existing configuration still binds.
             opts.UseStaticIndexes = options.UseStaticIndexes;
+            opts.AutoSaveChanges = options.AutoSaveChanges;
 #pragma warning restore CS0618
         });
 

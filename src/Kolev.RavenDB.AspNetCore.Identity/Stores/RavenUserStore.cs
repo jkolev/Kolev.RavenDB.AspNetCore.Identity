@@ -187,8 +187,10 @@ public class RavenUserStore<TUser> :
 
         // Fail early on values another user holds. Claim empty placeholders (left by the old 3-step create) and stale
         // reservations, whose owner is gone or no longer has the value.
+        var stampKey = Conventions.ConcurrencyStampCompareExchangeKeyFor(userId);
         var existing = await writeSession.Advanced.ClusterTransaction
-            .GetCompareExchangeValuesAsync<string>(candidates.Select(c => c.Key).ToArray(), cancellationToken);
+            .GetCompareExchangeValuesAsync<string>(candidates.Select(c => c.Key).Append(stampKey).ToArray(),
+                cancellationToken);
         var held = candidates
             .Where(c => existing.TryGetValue(c.Key, out var r) && r != null && !IsFree(r) && !Conventions.SameId(r.Value, userId))
             .ToList();
@@ -202,6 +204,13 @@ public class RavenUserStore<TUser> :
                     return IdentityResult.Failed(error);
                 }
             }
+        }
+
+        // The ID's stamp value is taken, unless it's one left by deleting a user that had none.
+        existing.TryGetValue(stampKey, out var existingStamp);
+        if (existingStamp != null && existingStamp.Value != Conventions.DeletedStampValue)
+        {
+            return IdentityResult.Failed(await DescribeIdConflictAsync(userId, presetId != null, cancellationToken));
         }
 
         var previousUserName = user.UserName;
@@ -225,8 +234,16 @@ public class RavenUserStore<TUser> :
             }
         }
 
-        writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
-            Conventions.ConcurrencyStampCompareExchangeKeyFor(userId), user.ConcurrencyStamp);
+        if (existingStamp != null)
+        {
+            // Left by deleting a user that had no stamp value; conditional on its index.
+            existingStamp.Value = user.ConcurrencyStamp;
+        }
+        else
+        {
+            // Conditional on the key not existing, so a create that takes the ID meanwhile makes this save fail.
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(stampKey, user.ConcurrencyStamp);
+        }
 
         try
         {
@@ -338,6 +355,15 @@ public class RavenUserStore<TUser> :
             .GetCompareExchangeValueAsync<string>(stampKey, cancellationToken);
         if (stampReservation != null &&
             !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+
+        // Without a stamp value, nothing shows a delete that committed but that this node hasn't applied yet; creating
+        // the value would then write the user back. Check again once earlier cluster-wide transactions are applied.
+        if (stampReservation == null &&
+            !await ClusterTransactionBarrier.ExistsAfterBarrierAsync(_session.Advanced.DocumentStore, DatabaseName,
+                user.Id, cancellationToken))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
@@ -543,6 +569,9 @@ public class RavenUserStore<TUser> :
     /// it was deleted outside the store, this releases the reservations the given copy lists (those that still point
     /// at its ID) and the stamp value, so its email, user name, logins, passkeys and ID can be used again. It first
     /// makes sure the document isn't just not visible yet, and returns ConcurrencyFailure if the user exists.
+    /// Deleting a user without a stamp value (saved before they existed, or outside the store) leaves a
+    /// <c>deleted</c> stamp value, so an update racing the delete fails instead of writing the user back; a new user
+    /// with the ID takes it over.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -566,24 +595,31 @@ public class RavenUserStore<TUser> :
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
 
+        // Deleting the stamp value by index makes the delete fail if an update commits first.
+        var stampReservation = await writeSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!),
+                cancellationToken);
+        if (stampReservation == null)
+        {
+            // A user saved before stamp values existed, or outside the store. Leave a "deleted" value, created
+            // conditionally: an update that also found no value then fails instead of writing the user back, whichever
+            // commits first.
+            writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
+                Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!), Conventions.DeletedStampValue);
+        }
+        else if (!string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+        {
+            return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+        else
+        {
+            writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
+        }
+
         writeSession.Delete(stored);
 
         // Use stored values; the caller's copy may have unsaved changes.
-        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(stored), user.Id, cancellationToken);
-
-        // Deleting by index makes the delete fail if an update commits first.
-        var stampReservation = await writeSession.Advanced.ClusterTransaction
-            .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id),
-                cancellationToken);
-        if (stampReservation != null)
-        {
-            if (!string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
-            {
-                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
-            }
-
-            writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
-        }
+        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(stored), user.Id!, cancellationToken);
 
         try
         {
@@ -596,7 +632,7 @@ public class RavenUserStore<TUser> :
         }
 
         // Otherwise the request session could write the deleted user back.
-        await EvictFromRequestSessionAsync(user.Id, cancellationToken);
+        await EvictFromRequestSessionAsync(user.Id!, cancellationToken);
 
         return IdentityResult.Success;
     }
@@ -654,7 +690,12 @@ public class RavenUserStore<TUser> :
         var stampReservation = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValueAsync<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!),
                 cancellationToken);
-        if (stampReservation != null &&
+        // A "deleted" value was left by deleting a user without one; keep it (see Conventions.DeletedStampValue).
+        if (stampReservation?.Value == Conventions.DeletedStampValue)
+        {
+            stampReservation = null;
+        }
+        else if (stampReservation != null &&
             !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
@@ -941,12 +982,15 @@ public class RavenUserStore<TUser> :
 
     private static string[] LoginKeysFor(TUser user) =>
         user.Logins
+            // A malformed entry (saved outside the store) has no key, and mustn't block writes to the user.
+            .Where(l => l != null && !string.IsNullOrEmpty(l.LoginProvider) && !string.IsNullOrEmpty(l.ProviderKey))
             .Select(l => Conventions.LoginCompareExchangeKeyFor(l.LoginProvider, l.ProviderKey))
             .Distinct()
             .ToArray();
 
     private static string[] PasskeyKeysFor(TUser user) =>
         (user.Passkeys ?? [])
+            .Where(p => p?.CredentialId is { Length: > 0 })
             .Select(p => Conventions.PasskeyCompareExchangeKeyFor(p.CredentialId))
             .Distinct()
             .ToArray();

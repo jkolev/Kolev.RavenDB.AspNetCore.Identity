@@ -37,6 +37,12 @@ public static class Conventions
     /// </summary>
     internal static bool CanReserve(string value) => !value.EndsWith('/') && !value.EndsWith('|');
 
+    /// <summary>
+    /// The stamp value left by deleting a user or role that had none. An update that found no stamp value then fails
+    /// instead of creating one and writing the document back; a new user or role with the ID takes it over.
+    /// </summary>
+    internal const string DeletedStampValue = "deleted";
+
     /// <summary>True if two document IDs name the same document: RavenDB IDs ignore case.</summary>
     internal static bool SameId(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 

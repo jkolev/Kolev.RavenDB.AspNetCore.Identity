@@ -24,5 +24,6 @@ public class RavenIdentityRole
     /// The role's claims, added to the principal of every member at sign-in. Saved with the role, so call
     /// <c>RoleManager.AddClaimAsync</c> or <c>RemoveClaimAsync</c>, which save it for you.
     /// </summary>
-    public virtual List<RavenIdentityRoleClaim> Claims { get; set; } = [];
+    /// <remarks>Null for a document saved with <c>"Claims": null</c> reads as an empty list.</remarks>
+    public virtual List<RavenIdentityRoleClaim> Claims { get; set => field = value ?? []; } = [];
 }
