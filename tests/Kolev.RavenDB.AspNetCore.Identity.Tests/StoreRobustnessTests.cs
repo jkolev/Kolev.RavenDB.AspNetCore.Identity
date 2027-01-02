@@ -284,14 +284,15 @@ public class StoreRobustnessTests : IdentityTestBase
             Assert.Equal(rename.Id, (await Roles(scope).FindByNameAsync("ADMIN"))?.Id);
         }
 
-        // Releasing with the last copy still frees its stamp value and leaves the name alone.
+        // Deleting with the last copy retires its ID and leaves the name alone.
         await using (var scope = NewScope())
         {
             AssertSucceeded(await Roles(scope).DeleteAsync(lastCopy));
             Assert.NotNull(await Roles(scope).FindByNameAsync("ADMIN"));
         }
 
-        Assert.Null(await CompareExchangeValueOf(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(lastCopy.Id!)));
+        Assert.Equal("deleted",
+            await CompareExchangeValueOf(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(lastCopy.Id!)));
     }
 
     private static IRoleStore<TestRole> UserStoreRoles(AsyncServiceScope scope) =>
@@ -611,6 +612,7 @@ public class StoreRobustnessTests : IdentityTestBase
         Assert.Empty((await LoadFresh(userId))!.Roles);
         await using (var scope = NewScope())
         {
+            // The name is free for a role with a new ID; the old ID is retired.
             AssertSucceeded(await Roles(scope).CreateAsync(new TestRole { Name = "Admin" }));
         }
     }

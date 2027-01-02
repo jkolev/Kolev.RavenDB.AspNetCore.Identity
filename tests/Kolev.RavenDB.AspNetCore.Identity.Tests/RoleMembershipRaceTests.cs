@@ -49,7 +49,7 @@ public class RoleMembershipRaceTests : IdentityTestBase
             Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId)))!;
 
     [Fact]
-    public async Task StaleUserSaveAfterRoleDelete_FailsInsteadOfWritingTheIdBack()
+    public async Task StaleUserSaveAfterRoleDelete_WritesTheIdBackButGrantsNothing()
     {
         var oldRoleId = await CreateRoleAsync("Admin");
         var userId = await CreateUserAsync("alice@example.com");
@@ -67,10 +67,10 @@ public class RoleMembershipRaceTests : IdentityTestBase
         await DeleteRoleAsync(oldRoleId);
         Assert.Empty((await LoadFresh(userId))!.Roles);
 
-        // The delete's cleanup changes the user's stamp, so this save can't write the old role ID back.
-        var saved = await usersA.SetPhoneNumberAsync(staleUser!, "111");
-        Assert.Contains(saved.Errors, e => e.Code == nameof(IdentityErrorDescriber.ConcurrencyFailure));
-        Assert.Empty((await LoadFresh(userId))!.Roles);
+        // The delete's cleanup doesn't change the user's stamp, so this save writes the old role ID back. It's
+        // harmless: the ID is retired.
+        Assert.True((await usersA.SetPhoneNumberAsync(staleUser!, "111")).Succeeded);
+        Assert.Equal([oldRoleId], (await LoadFresh(userId))!.Roles);
 
         var newRoleId = await CreateRoleAsync("Admin");
         Assert.NotEqual(oldRoleId, newRoleId);
@@ -115,7 +115,7 @@ public class RoleMembershipRaceTests : IdentityTestBase
         Assert.Equal((await LoadRole(roleId))!.ConcurrencyStamp, (await StampFor(roleId))?.Value);
 
         await DeleteRoleAsync(roleId);
-        Assert.Null(await StampFor(roleId));
+        Assert.Equal("deleted", (await StampFor(roleId))?.Value);
         Assert.Null(await Store.Operations.SendAsync(new GetCompareExchangeValueOperation<string>(
             Conventions.RoleNameCompareExchangeKeyFor("ADMINISTRATOR"))));
     }

@@ -38,8 +38,9 @@ public static class Conventions
     internal static bool CanReserve(string value) => !value.EndsWith('/') && !value.EndsWith('|');
 
     /// <summary>
-    /// The stamp value left by deleting a user or role that had none. An update that found no stamp value then fails
-    /// instead of creating one and writing the document back; a new user or role with the ID takes it over.
+    /// The stamp value of a deleted role, and of a deleted user that had none. An update that found no stamp value
+    /// then fails instead of creating one and writing the document back. A new user with the ID takes it over; a role
+    /// ID that has it is retired for good, so users still listing it never get another role.
     /// </summary>
     internal const string DeletedStampValue = "deleted";
 

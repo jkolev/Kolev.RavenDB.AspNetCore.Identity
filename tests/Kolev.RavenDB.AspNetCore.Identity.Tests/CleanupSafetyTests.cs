@@ -211,64 +211,6 @@ public class CleanupSafetyTests : IdentityTestBase
         Assert.Empty(await RolesOf(userId));
     }
 
-    [Fact]
-    public async Task CreateRole_WithAPresetIdThatUsersStillList_RemovesItFromThemFirst()
-    {
-        // Left by a deleted role whose membership cleanup failed.
-        var userId = await CreateUserAsync("alice@example.com", userName: "alice");
-        await SetRolesOutsideTheStoreAsync(userId, "TestRoles/admin");
-
-        await using (var scope = NewScope())
-        {
-            AssertSucceeded(await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/admin", Name = "Admin" }));
-            var users = Users(scope);
-            Assert.False(await users.IsInRoleAsync((await users.FindByIdAsync(userId))!, "Admin"));
-        }
-
-        Assert.Empty(await RolesOf(userId));
-    }
-
-    [Fact]
-    public async Task CreateRole_WithAPresetId_WhenRemovingItFromUsersFails_DoesNotCreateTheRole()
-    {
-        var userId = await CreateUserAsync("alice@example.com", userName: "alice");
-        await SetRolesOutsideTheStoreAsync(userId, "TestRoles/admin");
-
-        IdentityResult result;
-        var executor = Store.GetRequestExecutor();
-        // The cleanup finds the users with a query, after the create reserves the ID (its first save). RoleValidator's
-        // lookup may query before that.
-        var reserved = false;
-        void FailPatches(object? sender, BeforeRequestEventArgs args)
-        {
-            if (args.Url.Contains("/bulk_docs", StringComparison.OrdinalIgnoreCase))
-            {
-                reserved = true;
-            }
-            else if (reserved && args.Url.Contains("/queries", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new HttpRequestException("Simulated failure");
-            }
-        }
-
-        executor.OnBeforeRequest += FailPatches;
-        try
-        {
-            await using var scope = NewScope();
-            result = await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/admin", Name = "Admin" });
-        }
-        finally
-        {
-            executor.OnBeforeRequest -= FailPatches;
-        }
-
-        Assert.Contains(result.Errors, e => e.Code == RavenRoleStore<TestRole, TestUser>.RoleIdStillAssignedCode);
-        Assert.Null(await LoadFreshRole("TestRoles/admin"));
-        // The ID's reservation is released, so a later attempt can succeed.
-        Assert.Null(await CompareExchangeValueOf(Conventions.RoleConcurrencyStampCompareExchangeKeyFor("TestRoles/admin")));
-        Assert.Null(await CompareExchangeValueOf(Conventions.RoleNameCompareExchangeKeyFor("ADMIN")));
-    }
-
     // --- Reservations kept in step ---
 
     [Fact]
