@@ -60,7 +60,9 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
     /// <inheritdoc />
     /// <remarks>
     /// Returns display names (<see cref="RavenIdentityRole.Name"/>), which role claims and
-    /// <c>[Authorize(Roles = ...)]</c> compare exactly. IDs whose role no longer exists are skipped.
+    /// <c>[Authorize(Roles = ...)]</c> compare exactly. IDs whose role no longer exists are skipped. The roles are
+    /// loaded in one request through a short-lived session, so a user in many roles doesn't use up the request
+    /// session's request limit (30 by default).
     /// </remarks>
     public virtual async Task<IList<string>> GetRolesAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -70,18 +72,16 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
             return new List<string>();
         }
 
-        // One at a time, so a role whose ID the request session recorded as missing is still found.
-        var names = new List<string>();
-        foreach (var id in user.Roles.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            var role = await Session.LoadIfExistsAsync<TRole>(id, cancellationToken);
-            if (role != null)
-            {
-                names.Add(role.Name ?? role.NormalizedName!);
-            }
-        }
-
-        return names;
+        // A short-lived session also finds a role whose ID the request session recorded as missing.
+        using var session = Session.Advanced.DocumentStore.OpenAsyncSession(DatabaseName);
+        var roles = await session.LoadAsync<TRole>(user.Roles.Distinct(StringComparer.OrdinalIgnoreCase),
+            cancellationToken);
+        return user.Roles
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(id => roles.FirstOrDefault(r => Conventions.SameId(r.Key, id)).Value)
+            .Where(role => role != null)
+            .Select(role => role!.Name ?? role.NormalizedName!)
+            .ToList();
     }
 
     /// <inheritdoc />
@@ -120,11 +120,21 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
         return candidates.Where(u => u.Roles.Contains(roleId, StringComparer.OrdinalIgnoreCase)).ToList();
     }
 
-    /// <summary>Finds a role by name through its reservation, without recording a missing ID in the session.</summary>
+    /// <summary>
+    /// Finds a role by name through its reservation, loading it through a short-lived session so the request
+    /// session's request count and record of missing IDs are untouched. Null if the role no longer has that name.
+    /// </summary>
     private async Task<TRole?> FindRoleAsync(string normalizedRoleName, CancellationToken cancellationToken)
     {
-        var roleId = await RoleLookup.FindRoleIdAsync(Session.Advanced.DocumentStore, DatabaseName,
-            normalizedRoleName, cancellationToken);
-        return roleId == null ? null : await Session.LoadIfExistsAsync<TRole>(roleId, cancellationToken);
+        var store = Session.Advanced.DocumentStore;
+        var roleId = await RoleLookup.FindRoleIdAsync(store, DatabaseName, normalizedRoleName, cancellationToken);
+        if (roleId == null)
+        {
+            return null;
+        }
+
+        using var session = store.OpenAsyncSession(DatabaseName);
+        var role = await session.LoadAsync<TRole>(roleId, cancellationToken);
+        return role != null && RoleLookup.HasName(role, normalizedRoleName) ? role : null;
     }
 }

@@ -123,8 +123,10 @@ public class RavenUserStore<TUser> :
     /// <remarks>
     /// Saves the user and its email, user name, login and passkey reservations in one cluster-wide transaction. A user
     /// without an email address gets no email reservation. If <see cref="RavenIdentityUser.Id"/> is already set,
-    /// it is used as the document ID and must not belong to an existing document, and it can't end in <c>/</c> or
-    /// <c>|</c> (an <see cref="ArgumentException"/>). An email address or user name
+    /// it is used as the document ID, and it can't end in <c>/</c> or <c>|</c> (an <see cref="ArgumentException"/>);
+    /// otherwise the ID comes from the store's conventions. Either way, an existing document with that ID returns
+    /// <see cref="DuplicateUserIdCode"/>. A reservation whose user no longer exists, or no longer has that value (for
+    /// example after <c>@expires</c> or a change through a regular session), is taken over. An email address or user name
     /// ending in <c>/</c> or <c>|</c> returns InvalidEmail or InvalidUserName, because RavenDB doesn't accept
     /// reservation keys with those endings in a cluster-wide transaction.
     /// </remarks>
@@ -174,22 +176,31 @@ public class RavenUserStore<TUser> :
 
         using var writeSession = OpenClusterWideSession();
 
+        // Generate the ID now, so an ID from a custom convention gets the same checks as a preset one.
+        var userId = presetId ?? await NewDocumentIdAsync(user);
+
         // Atomic guards are off, so storing over an existing document would silently replace it.
-        if (presetId != null && await writeSession.LoadAsync<TUser>(presetId, cancellationToken) != null)
+        if (await writeSession.Advanced.ExistsAsync(userId, cancellationToken))
         {
-            return IdentityResult.Failed(DuplicateUserId(presetId));
+            return IdentityResult.Failed(DuplicateUserId(userId));
         }
 
-        // Fail early on values another user holds. Claim free reservations: only empty placeholders left by the old
-        // 3-step create (see IsFree).
+        // Fail early on values another user holds. Claim empty placeholders (left by the old 3-step create) and stale
+        // reservations, whose owner is gone or no longer has the value.
         var existing = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValuesAsync<string>(candidates.Select(c => c.Key).ToArray(), cancellationToken);
-        foreach (var (key, error) in candidates)
+        var held = candidates
+            .Where(c => existing.TryGetValue(c.Key, out var r) && r != null && !IsFree(r) && !Conventions.SameId(r.Value, userId))
+            .ToList();
+        if (held.Count > 0)
         {
-            if (existing.TryGetValue(key, out var reservation) && reservation != null &&
-                !IsFree(reservation))
+            var stale = await StaleReservationKeysAsync(held.Select(c => existing[c.Key]!), cancellationToken);
+            foreach (var (key, error) in held)
             {
-                return IdentityResult.Failed(error);
+                if (!stale.Contains(key))
+                {
+                    return IdentityResult.Failed(error);
+                }
             }
         }
 
@@ -198,28 +209,24 @@ public class RavenUserStore<TUser> :
         user.UserName = userName;
         user.ConcurrencyStamp = Guid.NewGuid().ToString();
 
-        await writeSession.StoreAsync(user, cancellationToken);
-
-        if (string.IsNullOrWhiteSpace(user.Id))
-        {
-            throw new InvalidOperationException("User ID was not assigned by RavenDB on store.");
-        }
+        await writeSession.StoreAsync(user, userId, cancellationToken);
 
         foreach (var (key, _) in candidates)
         {
             if (existing.TryGetValue(key, out var placeholder) && placeholder != null)
             {
-                // Conditional on the placeholder's index, like a create is conditional on the key not existing.
-                placeholder.Value = user.Id;
+                // Conditional on the index read above, like a create is conditional on the key not existing, so a
+                // reservation taken or changed meanwhile makes the save fail.
+                placeholder.Value = userId;
             }
             else
             {
-                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, user.Id);
+                writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, userId);
             }
         }
 
         writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
-            Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id), user.ConcurrencyStamp);
+            Conventions.ConcurrencyStampCompareExchangeKeyFor(userId), user.ConcurrencyStamp);
 
         try
         {
@@ -242,18 +249,9 @@ public class RavenUserStore<TUser> :
                 return IdentityResult.Failed(error);
             }
 
-            if (presetId == null)
-            {
-                return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
-            }
-
-            // Nothing visible conflicts, so the preset ID's stamp value is taken: by another create, or by a user
-            // removed outside the store whose values were never released.
-            return IdentityResult.Failed(await IsLeftoverOfRemovedUserAsync(presetId, cancellationToken)
-                ? DuplicateUserId(presetId,
-                    "It belonged to a user removed outside the store whose reservations are still held; release " +
-                    "them with DeleteAsync and a copy of the user, or with ReleaseReservationsOfRemovedUserAsync.")
-                : DuplicateUserId(presetId));
+            // Nothing visible conflicts, so the ID's stamp value may be taken: by another create, or by a user removed
+            // outside the store whose values were never released.
+            return IdentityResult.Failed(await DescribeIdConflictAsync(userId, presetId != null, cancellationToken));
         }
 
         return IdentityResult.Success;
@@ -267,15 +265,41 @@ public class RavenUserStore<TUser> :
             : $"The user ID '{id}' is still in use. {detail}"
     };
 
-    /// <summary>True if <paramref name="userId"/> has a stamp value but no document, after the barrier.</summary>
-    private async Task<bool> IsLeftoverOfRemovedUserAsync(string userId, CancellationToken cancellationToken)
+    /// <summary>
+    /// The error for a create that failed with no visible reservation conflict: DuplicateUserId if the ID's stamp
+    /// value is taken (explaining a removed user's leftovers), else ConcurrencyFailure for a generated ID.
+    /// </summary>
+    private async Task<IdentityError> DescribeIdConflictAsync(string userId, bool preset,
+        CancellationToken cancellationToken)
     {
         var store = _session.Advanced.DocumentStore;
         var stamp = await store.Operations.ForDatabase(DatabaseName).SendAsync(
             new GetCompareExchangeValueOperation<string>(Conventions.ConcurrencyStampCompareExchangeKeyFor(userId)),
             token: cancellationToken);
-        return stamp != null &&
-            !await ClusterTransactionBarrier.ExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken);
+        if (stamp == null)
+        {
+            return preset ? DuplicateUserId(userId) : ErrorDescriber.ConcurrencyFailure();
+        }
+
+        return await ClusterTransactionBarrier.ExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken)
+            ? DuplicateUserId(userId)
+            : DuplicateUserId(userId,
+                "It belonged to a user removed outside the store whose reservations are still held; release " +
+                "them with DeleteAsync and a copy of the user, or with ReleaseReservationsOfRemovedUserAsync.");
+    }
+
+    /// <summary>A new document ID for <paramref name="user"/> from the store's conventions.</summary>
+    private async Task<string> NewDocumentIdAsync(TUser user)
+    {
+        var id = await _session.Advanced.DocumentStore.Conventions.GenerateDocumentIdAsync(DatabaseName, user);
+        if (string.IsNullOrWhiteSpace(id) || !Conventions.CanReserve(id))
+        {
+            throw new InvalidOperationException(
+                $"The ID convention returned '{id}'. User IDs must be complete and can't end in '/' or '|': " +
+                "RavenDB doesn't accept such IDs in a cluster-wide transaction.");
+        }
+
+        return id;
     }
 
     /// <inheritdoc />
@@ -360,11 +384,11 @@ public class RavenUserStore<TUser> :
             {
                 writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(emailKey, user.Id);
             }
-            else if (emailReservation.Value == user.Id)
+            else if (Conventions.SameId(emailReservation.Value, user.Id))
             {
                 // Already ours.
             }
-            else if (IsFree(emailReservation))
+            else if (await IsClaimableAsync(emailReservation, cancellationToken))
             {
                 // Claim it, conditional on its index.
                 emailReservation.Value = user.Id;
@@ -408,11 +432,11 @@ public class RavenUserStore<TUser> :
         {
             writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(userNameKey, user.Id);
         }
-        else if (userNameReservation.Value == user.Id)
+        else if (Conventions.SameId(userNameReservation.Value, user.Id))
         {
             // Already ours.
         }
-        else if (IsFree(userNameReservation))
+        else if (await IsClaimableAsync(userNameReservation, cancellationToken))
         {
             userNameReservation.Value = user.Id;
         }
@@ -545,22 +569,7 @@ public class RavenUserStore<TUser> :
         writeSession.Delete(stored);
 
         // Use stored values; the caller's copy may have unsaved changes.
-        if (!string.IsNullOrWhiteSpace(stored.Email))
-        {
-            await DeleteOwnedReservationAsync(writeSession,
-                Conventions.CompareExchangeKeyFor(new NormalizedEmail(stored.Email).Value), user.Id, cancellationToken);
-        }
-
-        if (!string.IsNullOrWhiteSpace(stored.UserName))
-        {
-            await DeleteOwnedReservationAsync(writeSession, Conventions.UserNameCompareExchangeKeyFor(stored.UserName),
-                user.Id, cancellationToken);
-        }
-
-        foreach (var key in LoginKeysFor(stored).Concat(PasskeyKeysFor(stored)))
-        {
-            await DeleteOwnedReservationAsync(writeSession, key, user.Id, cancellationToken);
-        }
+        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(stored), user.Id, cancellationToken);
 
         // Deleting by index makes the delete fail if an update commits first.
         var stampReservation = await writeSession.Advanced.ClusterTransaction
@@ -651,22 +660,7 @@ public class RavenUserStore<TUser> :
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
 
-        var keys = new List<string>();
-        if (!string.IsNullOrWhiteSpace(user.Email))
-        {
-            keys.Add(Conventions.CompareExchangeKeyFor(new NormalizedEmail(user.Email).Value));
-        }
-
-        if (!string.IsNullOrWhiteSpace(user.UserName))
-        {
-            keys.Add(Conventions.UserNameCompareExchangeKeyFor(user.UserName));
-        }
-
-        keys.AddRange(LoginKeysFor(user).Concat(PasskeyKeysFor(user)));
-        foreach (var key in keys.Where(Conventions.CanReserve))
-        {
-            await DeleteOwnedReservationAsync(writeSession, key, user.Id!, cancellationToken);
-        }
+        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(user), user.Id!, cancellationToken);
 
         if (stampReservation != null)
         {
@@ -696,7 +690,12 @@ public class RavenUserStore<TUser> :
     public virtual async Task<TUser?> FindByIdAsync(string userId, CancellationToken cancellationToken)
     {
         ThrowIfDisposedOrCancelled(cancellationToken);
-        ArgumentException.ThrowIfNullOrWhiteSpace(userId);
+        ArgumentNullException.ThrowIfNull(userId);
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return null;
+        }
+
         return await _session.LoadIfExistsAsync<TUser>(userId, cancellationToken);
     }
 
@@ -971,11 +970,11 @@ public class RavenUserStore<TUser> :
                 {
                     writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, userId);
                 }
-                else if (reservation.Value == userId)
+                else if (Conventions.SameId(reservation.Value, userId))
                 {
                     // Already ours.
                 }
-                else if (IsFree(reservation))
+                else if (await IsClaimableAsync(reservation, cancellationToken))
                 {
                     reservation.Value = userId;
                 }
@@ -994,10 +993,7 @@ public class RavenUserStore<TUser> :
             }
         }
 
-        foreach (var removedKey in storedKeys.Except(currentKeys))
-        {
-            await DeleteOwnedReservationAsync(writeSession, removedKey, userId, cancellationToken);
-        }
+        await DeleteOwnedReservationsAsync(writeSession, storedKeys.Except(currentKeys), userId, cancellationToken);
 
         return true;
     }
@@ -1311,28 +1307,108 @@ public class RavenUserStore<TUser> :
         e is ConcurrencyException or ClusterTransactionConcurrencyException;
 
     /// <summary>Queues deleting a reservation if it belongs to <paramref name="userId"/> or is an empty placeholder.</summary>
-    private async Task DeleteOwnedReservationAsync(IAsyncDocumentSession clusterSession, string key,
+    private Task DeleteOwnedReservationAsync(IAsyncDocumentSession clusterSession, string key,
+        string userId, CancellationToken cancellationToken) =>
+        DeleteOwnedReservationsAsync(clusterSession, [key], userId, cancellationToken);
+
+    /// <summary>
+    /// Queues the deletion of each of <paramref name="keys"/> that is empty or points at <paramref name="userId"/>,
+    /// reading them in one request (a session allows 30 by default).
+    /// </summary>
+    private async Task DeleteOwnedReservationsAsync(IAsyncDocumentSession clusterSession, IEnumerable<string> keys,
         string userId, CancellationToken cancellationToken)
     {
-        var reservation = await clusterSession.Advanced.ClusterTransaction
-            .GetCompareExchangeValueAsync<string>(key, cancellationToken);
-
-        if (reservation == null)
+        var keyArray = keys.Distinct().ToArray();
+        if (keyArray.Length == 0)
         {
-            // Expected for legacy users.
-            _logger.LogDebug("No reservation {CompareExchangeKey} found for user {UserId}", key, userId);
             return;
         }
 
-        if (!string.IsNullOrEmpty(reservation.Value) && reservation.Value != userId)
+        var reservations = await clusterSession.Advanced.ClusterTransaction
+            .GetCompareExchangeValuesAsync<string>(keyArray, cancellationToken);
+        foreach (var key in keyArray)
         {
-            _logger.LogWarning(
-                "Reservation {CompareExchangeKey} belongs to {OwnerId}, not {UserId}; leaving it in place",
-                key, reservation.Value, userId);
-            return;
+            if (!reservations.TryGetValue(key, out var reservation) || reservation == null)
+            {
+                // Expected for legacy users.
+                _logger.LogDebug("No reservation {CompareExchangeKey} found for user {UserId}", key, userId);
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(reservation.Value) && !Conventions.SameId(reservation.Value, userId))
+            {
+                _logger.LogWarning(
+                    "Reservation {CompareExchangeKey} belongs to {OwnerId}, not {UserId}; leaving it in place",
+                    key, reservation.Value, userId);
+                continue;
+            }
+
+            clusterSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(reservation);
+        }
+    }
+
+    /// <summary>The reservation keys for <paramref name="user"/>'s current values, skipping ones that can't exist.</summary>
+    private static HashSet<string> ReservationKeysOf(TUser user)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(user.Email))
+        {
+            keys.Add(Conventions.CompareExchangeKeyFor(new NormalizedEmail(user.Email).Value));
         }
 
-        clusterSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(reservation);
+        if (!string.IsNullOrWhiteSpace(user.UserName))
+        {
+            keys.Add(Conventions.UserNameCompareExchangeKeyFor(user.UserName));
+        }
+
+        keys.UnionWith(LoginKeysFor(user));
+        keys.UnionWith(PasskeyKeysFor(user));
+        keys.RemoveWhere(k => !Conventions.CanReserve(k));
+        return keys;
+    }
+
+    /// <summary>Whether a reservation held by someone else can be claimed; see <see cref="StaleReservationKeysAsync"/>.</summary>
+    private async Task<bool> IsClaimableAsync(CompareExchangeValue<string> reservation,
+        CancellationToken cancellationToken) =>
+        IsFree(reservation) || (await StaleReservationKeysAsync([reservation], cancellationToken)).Contains(reservation.Key);
+
+    /// <summary>
+    /// The keys of <paramref name="reservations"/> whose owner no longer exists or no longer has the value.
+    /// </summary>
+    /// <remarks>
+    /// The reservations must have been read before this is called. A cluster-wide transaction's compare/exchange
+    /// values can be visible before its documents, so the owners are loaded only after
+    /// <see cref="ClusterTransactionBarrier"/>: any owner that committed before the reservations were read is then
+    /// visible. Claims are conditional on the index read, so a reservation that changes meanwhile fails the save.
+    /// </remarks>
+    private async Task<HashSet<string>> StaleReservationKeysAsync(IEnumerable<CompareExchangeValue<string>> reservations,
+        CancellationToken cancellationToken)
+    {
+        var held = reservations.Where(r => !IsFree(r)).ToList();
+        var stale = new HashSet<string>(StringComparer.Ordinal);
+        if (held.Count == 0)
+        {
+            return stale;
+        }
+
+        var store = _session.Advanced.DocumentStore;
+        await ClusterTransactionBarrier.AwaitAsync(store, DatabaseName, cancellationToken);
+        using var session = store.OpenAsyncSession(DatabaseName);
+        var owners = await session.LoadAsync<TUser>(held.Select(r => r.Value).Distinct(StringComparer.OrdinalIgnoreCase),
+            cancellationToken);
+        foreach (var reservation in held)
+        {
+            var owner = owners.FirstOrDefault(o => Conventions.SameId(o.Key, reservation.Value)).Value;
+            if (owner == null || !ReservationKeysOf(owner).Contains(reservation.Key))
+            {
+                _logger.LogInformation(
+                    "Reservation {CompareExchangeKey} is stale: {OwnerId} is gone or no longer has the value",
+                    reservation.Key, reservation.Value);
+                stale.Add(reservation.Key);
+            }
+        }
+
+        return stale;
     }
 
     /// <summary>
@@ -1348,7 +1424,7 @@ public class RavenUserStore<TUser> :
             var reservation = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
                 token: cancellationToken);
             // An empty value is a placeholder, which nobody owns.
-            if (reservation != null && !string.IsNullOrEmpty(reservation.Value) && reservation.Value != userId)
+            if (reservation != null && !string.IsNullOrEmpty(reservation.Value) && !Conventions.SameId(reservation.Value, userId))
             {
                 return error;
             }
@@ -1358,14 +1434,9 @@ public class RavenUserStore<TUser> :
     }
 
     /// <summary>
-    /// Whether a reservation held by someone else can be claimed: only an empty placeholder left by the old 3-step
-    /// create. Claims are conditional on the reservation's index, so a concurrent change makes the save fail instead.
+    /// True for an empty placeholder left by the old 3-step create, which nobody owns. A reservation with an owner can
+    /// still be claimed if it's stale; see <see cref="StaleReservationKeysAsync"/>.
     /// </summary>
-    /// <remarks>
-    /// A reservation whose user can't be found is not free: a cluster-wide transaction's compare/exchange values can
-    /// become visible before its documents, so the user may have been created a moment ago. Reservations of users
-    /// deleted outside the store are released by <see cref="DeleteAsync"/> with the deleted user's copy.
-    /// </remarks>
     private static bool IsFree(CompareExchangeValue<string> reservation) => string.IsNullOrEmpty(reservation.Value);
 
     public virtual Task SetPhoneNumberAsync(TUser user, string? phoneNumber, CancellationToken cancellationToken)
