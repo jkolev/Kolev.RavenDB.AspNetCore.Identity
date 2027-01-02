@@ -236,10 +236,16 @@ public class CleanupSafetyTests : IdentityTestBase
 
         IdentityResult result;
         var executor = Store.GetRequestExecutor();
+        // The cleanup finds the users with a query, after the create reserves the ID (its first save). RoleValidator's
+        // lookup may query before that.
+        var reserved = false;
         void FailPatches(object? sender, BeforeRequestEventArgs args)
         {
-            if (args.Url.Contains("/queries", StringComparison.OrdinalIgnoreCase) &&
-                args.Request.Method == HttpMethod.Patch)
+            if (args.Url.Contains("/bulk_docs", StringComparison.OrdinalIgnoreCase))
+            {
+                reserved = true;
+            }
+            else if (reserved && args.Url.Contains("/queries", StringComparison.OrdinalIgnoreCase))
             {
                 throw new HttpRequestException("Simulated failure");
             }
@@ -258,6 +264,8 @@ public class CleanupSafetyTests : IdentityTestBase
 
         Assert.Contains(result.Errors, e => e.Code == RavenRoleStore<TestRole, TestUser>.RoleIdStillAssignedCode);
         Assert.Null(await LoadFreshRole("TestRoles/admin"));
+        // The ID's reservation is released, so a later attempt can succeed.
+        Assert.Null(await CompareExchangeValueOf(Conventions.RoleConcurrencyStampCompareExchangeKeyFor("TestRoles/admin")));
         Assert.Null(await CompareExchangeValueOf(Conventions.RoleNameCompareExchangeKeyFor("ADMIN")));
     }
 

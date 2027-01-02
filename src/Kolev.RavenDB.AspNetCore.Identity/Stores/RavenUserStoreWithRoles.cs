@@ -121,20 +121,10 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
     }
 
     /// <summary>
-    /// Finds a role by name through its reservation, loading it through a short-lived session so the request
-    /// session's request count and record of missing IDs are untouched. Null if the role no longer has that name.
+    /// Finds a role by name as <see cref="RavenRoleStore{TRole,TUser}.FindByNameAsync"/> does, through a short-lived
+    /// session so the request session's request count and record of missing IDs are untouched.
     /// </summary>
-    private async Task<TRole?> FindRoleAsync(string normalizedRoleName, CancellationToken cancellationToken)
-    {
-        var store = Session.Advanced.DocumentStore;
-        var roleId = await RoleLookup.FindRoleIdAsync(store, DatabaseName, normalizedRoleName, cancellationToken);
-        if (roleId == null)
-        {
-            return null;
-        }
-
-        using var session = store.OpenAsyncSession(DatabaseName);
-        var role = await session.LoadAsync<TRole>(roleId, cancellationToken);
-        return role != null && RoleLookup.HasName(role, normalizedRoleName) ? role : null;
-    }
+    private Task<TRole?> FindRoleAsync(string normalizedRoleName, CancellationToken cancellationToken) =>
+        RoleLookup.FindRoleAsync<TRole>(Session.Advanced.DocumentStore, DatabaseName, normalizedRoleName,
+            cancellationToken);
 }

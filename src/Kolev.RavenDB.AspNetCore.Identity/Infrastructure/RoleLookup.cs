@@ -1,4 +1,5 @@
 using Raven.Client.Documents;
+using Raven.Client.Documents.Linq;
 using Raven.Client.Documents.Operations.CompareExchange;
 using Kolev.RavenDB.AspNetCore.Identity.Models;
 
@@ -16,6 +17,38 @@ internal static class RoleLookup
                 Conventions.RoleNameCompareExchangeKeyFor(normalizedRoleName)),
             token: cancellationToken);
         return string.IsNullOrEmpty(reservation?.Value) ? null : reservation.Value;
+    }
+
+    /// <summary>
+    /// Finds a role by name through a short-lived session: the one its reservation points at if it still has that
+    /// name, else (for a role saved outside the store, which has no reservation until its first update through the
+    /// store) one found by an index query. Null if no role has that name.
+    /// </summary>
+    /// <remarks>
+    /// The short-lived session keeps lookups out of the request session's request count (30 by default), which
+    /// matters because Identity looks up every role of a user when it signs them in. The index query can miss a role
+    /// saved moments ago.
+    /// </remarks>
+    public static async Task<TRole?> FindRoleAsync<TRole>(IDocumentStore store, string database,
+        string normalizedRoleName, CancellationToken cancellationToken)
+        where TRole : RavenIdentityRole
+    {
+        var roleId = await FindRoleIdAsync(store, database, normalizedRoleName, cancellationToken);
+        using var session = store.OpenAsyncSession(database);
+        if (roleId != null)
+        {
+            var role = await session.LoadAsync<TRole>(roleId, cancellationToken);
+            if (role != null && HasName(role, normalizedRoleName))
+            {
+                return role;
+            }
+        }
+
+        var candidates = await session.Query<TRole>()
+            .Where(r => r.NormalizedName == normalizedRoleName || r.Name == normalizedRoleName)
+            .Take(16)
+            .ToListAsync(cancellationToken);
+        return candidates.FirstOrDefault(r => HasName(r, normalizedRoleName));
     }
 
     /// <summary>
