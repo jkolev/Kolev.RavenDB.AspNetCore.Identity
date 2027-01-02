@@ -37,6 +37,9 @@ public static class Conventions
     /// </summary>
     internal static bool CanReserve(string value) => !value.EndsWith('/') && !value.EndsWith('|');
 
+    /// <summary>True if two document IDs name the same document: RavenDB IDs ignore case.</summary>
+    internal static bool SameId(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Prefix of the compare/exchange keys that tie an external login to one user.</summary>
     public const string LoginReservationKeyPrefix = "logins/";
 

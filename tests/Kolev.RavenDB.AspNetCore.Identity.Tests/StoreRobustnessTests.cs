@@ -184,7 +184,7 @@ public class StoreRobustnessTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task UserDeletedOutsideTheStore_BlocksItsValuesUntilDeleteAsyncReleasesThem()
+    public async Task UserDeletedOutsideTheStore_FreesItsValuesButNotItsIdUntilDeleteAsyncReleasesIt()
     {
         var oldId = await CreateUserAsync("alice@example.com", userName: "alice");
         TestUser lastCopy;
@@ -197,36 +197,44 @@ public class StoreRobustnessTests : IdentityTestBase
 
         await DeleteOutsideTheStoreAsync(oldId);
 
-        // A reservation whose user can't be found isn't taken over: that user may have been created a moment ago.
+        // Its email, user name and login are taken over: the store checks the owner is really gone first.
+        string newId;
         await using (var scope = NewScope())
         {
-            var result = await Users(scope).CreateAsync(new TestUser { Email = "alice@example.com", UserName = "alice" });
-            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateEmail));
+            var users = Users(scope);
+            var user = new TestUser { Email = "alice@example.com", UserName = "alice" };
+            AssertSucceeded(await users.CreateAsync(user));
+            AssertSucceeded(await users.AddLoginAsync(user, new UserLoginInfo("Google", "google-key", "Google")));
+            newId = user.Id!;
         }
 
+        Assert.Equal(newId, await ReservationFor("alice@example.com"));
+        Assert.Equal(newId, await UserNameReservationFor("alice"));
+
+        // Its ID isn't: other data may still refer to it.
+        await using (var scope = NewScope())
+        {
+            var result = await Users(scope).CreateAsync(new TestUser { Id = oldId, Email = "bob@example.com", UserName = "bob" });
+            Assert.Contains(result.Errors, e => e.Code == RavenUserStore<TestUser>.DuplicateUserIdCode);
+        }
+
+        // Releasing with the last copy frees the ID and leaves the new owner's reservations alone.
         await using (var scope = NewScope())
         {
             AssertSucceeded(await Users(scope).DeleteAsync(lastCopy));
         }
 
-        Assert.Null(await ReservationFor("alice@example.com"));
-        Assert.Null(await UserNameReservationFor("alice"));
         Assert.Null(await CompareExchangeValueOf(Conventions.ConcurrencyStampCompareExchangeKeyFor(oldId)));
+        Assert.Equal(newId, await ReservationFor("alice@example.com"));
 
-        // Everything is free again, including the ID.
         await using (var scope = NewScope())
         {
-            var users = Users(scope);
-            var user = new TestUser { Id = oldId, Email = "alice@example.com", UserName = "alice" };
-            AssertSucceeded(await users.CreateAsync(user));
-            AssertSucceeded(await users.AddLoginAsync(user, new UserLoginInfo("Google", "google-key", "Google")));
+            AssertSucceeded(await Users(scope).CreateAsync(new TestUser { Id = oldId, Email = "bob@example.com", UserName = "bob" }));
         }
-
-        Assert.Equal(oldId, await ReservationFor("alice@example.com"));
     }
 
     [Fact]
-    public async Task ChangeEmail_ToOneReservedByAUserDeletedOutsideTheStore_ReturnsDuplicateEmail()
+    public async Task ChangeEmail_ToOneReservedByAUserDeletedOutsideTheStore_TakesItOver()
     {
         var oldId = await CreateUserAsync("alice@example.com", userName: "alice");
         var bobId = await CreateUserAsync("bob@example.com", userName: "bob");
@@ -235,11 +243,11 @@ public class StoreRobustnessTests : IdentityTestBase
         await using (var scope = NewScope())
         {
             var users = Users(scope);
-            var result = await users.SetEmailAsync((await users.FindByIdAsync(bobId))!, "alice@example.com");
-            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateEmail));
+            AssertSucceeded(await users.SetEmailAsync((await users.FindByIdAsync(bobId))!, "alice@example.com"));
         }
 
-        Assert.Equal(oldId, await ReservationFor("alice@example.com"));
+        Assert.Equal(bobId, await ReservationFor("alice@example.com"));
+        Assert.Null(await ReservationFor("bob@example.com"));
     }
 
     [Fact]
@@ -255,7 +263,7 @@ public class StoreRobustnessTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task RoleDeletedOutsideTheStore_BlocksItsNameUntilDeleteAsyncReleasesIt()
+    public async Task RoleDeletedOutsideTheStore_FreesItsName()
     {
         TestRole lastCopy;
         await using (var scope = NewScope())
@@ -266,30 +274,24 @@ public class StoreRobustnessTests : IdentityTestBase
 
         await DeleteOutsideTheStoreAsync(lastCopy.Id!);
 
+        // Renaming another role to the name takes it over, as does creating one.
         await using (var scope = NewScope())
         {
-            var result = await UserStoreRoles(scope).CreateAsync(
-                new TestRole { Name = "Admin", NormalizedName = "ADMIN" }, CancellationToken.None);
-            Assert.Contains(result.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateRoleName));
-
             var rename = new TestRole { Name = "Editor" };
             AssertSucceeded(await Roles(scope).CreateAsync(rename));
             await Roles(scope).SetRoleNameAsync(rename, "Admin");
-            var renamed = await UserStoreRoles(scope).UpdateAsync(rename, CancellationToken.None);
-            Assert.Contains(renamed.Errors, e => e.Code == nameof(IdentityErrorDescriber.DuplicateRoleName));
+            AssertSucceeded(await UserStoreRoles(scope).UpdateAsync(rename, CancellationToken.None));
+            Assert.Equal(rename.Id, (await Roles(scope).FindByNameAsync("ADMIN"))?.Id);
         }
 
+        // Releasing with the last copy still frees its stamp value and leaves the name alone.
         await using (var scope = NewScope())
         {
             AssertSucceeded(await Roles(scope).DeleteAsync(lastCopy));
+            Assert.NotNull(await Roles(scope).FindByNameAsync("ADMIN"));
         }
 
-        await using (var scope = NewScope())
-        {
-            var role = new TestRole { Name = "Admin" };
-            AssertSucceeded(await Roles(scope).CreateAsync(role));
-            Assert.Equal(role.Id, (await Roles(scope).FindByNameAsync("ADMIN"))?.Id);
-        }
+        Assert.Null(await CompareExchangeValueOf(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(lastCopy.Id!)));
     }
 
     private static IRoleStore<TestRole> UserStoreRoles(AsyncServiceScope scope) =>
@@ -371,7 +373,8 @@ public class StoreRobustnessTests : IdentityTestBase
         await using (var scope = NewScope())
         {
             var store = new FailAfterCommitRoleStore(RequestSession(scope));
-            var role = (await store.FindByIdAsync(id, CancellationToken.None))!;
+            // The store reads roles through short-lived sessions; here the app loaded it through the request session.
+            var role = (await RequestSession(scope).LoadAsync<TestRole>(id))!;
             Assert.True(RequestSession(scope).Advanced.IsLoaded(id));
             role.Name = "Editors";
             role.NormalizedName = "EDITORS";
