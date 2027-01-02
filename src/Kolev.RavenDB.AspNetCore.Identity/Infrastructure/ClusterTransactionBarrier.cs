@@ -31,10 +31,11 @@ internal static class ClusterTransactionBarrier
     /// <returns>
     /// The barrier's cluster index: every compare/exchange value with a higher index was written after the barrier.
     /// </returns>
-    /// <exception cref="InvalidOperationException">The barrier's value couldn't be read back, so there's no index.</exception>
+    /// <exception cref="InvalidOperationException">The save didn't report the barrier's index.</exception>
     public static async Task<long> AwaitAsync(IDocumentStore store, string database, CancellationToken cancellationToken)
     {
         var key = KeyPrefix + Guid.NewGuid().ToString("N");
+        long index;
         using (var session = store.OpenAsyncSession(new SessionOptions
                {
                    Database = database,
@@ -42,24 +43,31 @@ internal static class ClusterTransactionBarrier
                    DisableAtomicDocumentWritesInClusterWideTransaction = true
                }))
         {
-            session.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, string.Empty);
+            var value = session.Advanced.ClusterTransaction.CreateCompareExchangeValue(key, string.Empty);
             await session.SaveChangesAsync(cancellationToken);
+            // The save reports the value's index back, so there's no read that could reach a node that hasn't
+            // applied it yet (with a read balance setting such as RoundRobin).
+            index = value.Index;
+        }
+
+        if (index <= 0)
+        {
+            // Callers compare values to this index to leave newer ones alone; guessing would release them.
+            throw new InvalidOperationException($"The cluster-wide barrier '{key}' didn't report its index; try again.");
         }
 
         // Not needed for the barrier; only keeps the values from piling up. A leftover one is harmless.
-        var operations = store.Operations.ForDatabase(database);
-        var value = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
-            token: CancellationToken.None);
-        if (value == null)
+        try
         {
-            // Callers compare values to this index to leave newer ones alone; guessing would release them.
-            throw new InvalidOperationException(
-                $"The cluster-wide barrier value '{key}' was gone right after it was written; try again.");
+            await store.Operations.ForDatabase(database).SendAsync(
+                new DeleteCompareExchangeValueOperation<string>(key, index), token: CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            // Left for later; the barrier itself succeeded.
         }
 
-        await operations.SendAsync(new DeleteCompareExchangeValueOperation<string>(key, value.Index),
-            token: CancellationToken.None);
-        return value.Index;
+        return index;
     }
 
     /// <summary>

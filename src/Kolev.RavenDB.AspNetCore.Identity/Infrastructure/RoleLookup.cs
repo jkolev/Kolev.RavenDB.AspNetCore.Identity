@@ -27,7 +27,9 @@ internal static class RoleLookup
     /// <remarks>
     /// The short-lived session keeps lookups out of the request session's request count (30 by default), which
     /// matters because Identity looks up every role of a user when it signs them in. The index query can miss a role
-    /// saved moments ago.
+    /// saved moments ago. A role it finds whose ID is retired (a deleted role restored from a revision or a backup) is
+    /// skipped. A role found through its reservation isn't checked: deleting a role releases the reservation, and a
+    /// restored role can't get one back, because updating it is refused.
     /// </remarks>
     public static async Task<TRole?> FindRoleAsync<TRole>(IDocumentStore store, string database,
         string normalizedRoleName, CancellationToken cancellationToken)
@@ -44,11 +46,50 @@ internal static class RoleLookup
             }
         }
 
-        var candidates = await session.Query<TRole>()
-            .Where(r => r.NormalizedName == normalizedRoleName || r.Name == normalizedRoleName)
-            .Take(16)
-            .ToListAsync(cancellationToken);
-        return candidates.FirstOrDefault(r => HasName(r, normalizedRoleName));
+        var candidates = (await session.Query<TRole>()
+                .Where(r => r.NormalizedName == normalizedRoleName || r.Name == normalizedRoleName)
+                .Take(16)
+                .ToListAsync(cancellationToken))
+            .Where(r => r.Id != null && HasName(r, normalizedRoleName))
+            .ToList();
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var retired = await RetiredIdsAsync(store, database, candidates.Select(r => r.Id!), cancellationToken);
+        return candidates.FirstOrDefault(r => !retired.Contains(r.Id!));
+    }
+
+    /// <summary>
+    /// The IDs among <paramref name="roleIds"/> that are retired: their <c>rolestamps/</c> value is
+    /// <see cref="Conventions.DeletedStampValue"/>, so their role was deleted (and any document with the ID is a
+    /// restored copy that grants nothing). One request.
+    /// </summary>
+    public static async Task<HashSet<string>> RetiredIdsAsync(IDocumentStore store, string database,
+        IEnumerable<string> roleIds, CancellationToken cancellationToken)
+    {
+        var ids = roleIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var retired = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (ids.Count == 0)
+        {
+            return retired;
+        }
+
+        var keys = ids.Select(Conventions.RoleConcurrencyStampCompareExchangeKeyFor).ToArray();
+        var values = await store.Operations.ForDatabase(database).SendAsync(
+            new GetCompareExchangeValuesOperation<string>(keys), token: cancellationToken);
+        var byKey = new Dictionary<string, CompareExchangeValue<string>>(values, StringComparer.OrdinalIgnoreCase);
+        foreach (var id in ids)
+        {
+            if (byKey.TryGetValue(Conventions.RoleConcurrencyStampCompareExchangeKeyFor(id), out var value) &&
+                value?.Value == Conventions.DeletedStampValue)
+            {
+                retired.Add(id);
+            }
+        }
+
+        return retired;
     }
 
     /// <summary>

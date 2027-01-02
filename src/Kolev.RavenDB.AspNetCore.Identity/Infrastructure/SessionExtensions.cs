@@ -54,6 +54,15 @@ internal static class SessionExtensions
         return session.InCollectionOf(await session.LoadAsync<T>(id, cancellationToken));
     }
 
+    /// <summary>Evicts whatever entity the session tracks for <paramref name="id"/>, whatever its type.</summary>
+    public static void EvictTracked(this IAsyncDocumentSession session, string id)
+    {
+        if (TrackedEntity(session, id) is { } tracked)
+        {
+            session.Advanced.Evict(tracked);
+        }
+    }
+
     private static object? TrackedEntity(IAsyncDocumentSession session, string id) =>
         session.Advanced.GetTrackedEntities()
             .FirstOrDefault(e => string.Equals(e.Key, id, StringComparison.OrdinalIgnoreCase)).Value?.Entity;

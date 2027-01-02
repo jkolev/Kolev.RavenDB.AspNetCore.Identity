@@ -87,11 +87,9 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         }
 
         var presetId = string.IsNullOrWhiteSpace(role.Id) ? null : role.Id;
-        if (presetId != null && !Conventions.CanReserve(presetId))
+        if (presetId != null && !Conventions.CanUseRoleId(presetId))
         {
-            throw new ArgumentException(
-                $"The role ID '{presetId}' can't end in '/' or '|': RavenDB doesn't accept such IDs in a cluster-wide transaction.",
-                nameof(role));
+            throw new ArgumentException($"The role ID '{presetId}' {Conventions.IdRequirement}.", nameof(role));
         }
 
         var nameKey = Conventions.RoleNameCompareExchangeKeyFor(normalizedName);
@@ -153,7 +151,8 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             role.ConcurrencyStamp = previousConcurrencyStamp;
 
             _logger.LogInformation(e, "Role name {RoleName} or role {RoleId} is already taken", normalizedName, roleId);
-            if (await IsNameHeldByAnotherAsync(nameKey, roleId: null, cancellationToken))
+            // A reservation pointing at this ID belongs to a create that took it meanwhile: the ID conflict below.
+            if (await IsNameHeldByAnotherAsync(nameKey, roleId, cancellationToken))
             {
                 return IdentityResult.Failed(ErrorDescriber.DuplicateRoleName(role.Name ?? normalizedName));
             }
@@ -169,9 +168,21 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// <remarks>
     /// A changed normalized name moves the name reservation in the same transaction, so renaming a role is
     /// supported and doesn't touch its users, who hold the role's ID. A deleted role that came back (restored from a
-    /// revision or a backup) keeps its retired ID and returns <see cref="RoleIdRetiredCode"/>.
+    /// revision or a backup) keeps its retired ID and returns <see cref="RoleIdRetiredCode"/>. On success or failure,
+    /// the request session stops tracking the role, so a later save there can't write the rejected changes.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TRole role, CancellationToken cancellationToken)
+    {
+        var result = await UpdateCoreAsync(role, cancellationToken);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(role.Id))
+        {
+            await EvictFromRequestSessionAsync(role.Id, CancellationToken.None);
+        }
+
+        return result;
+    }
+
+    private async Task<IdentityResult> UpdateCoreAsync(TRole role, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
@@ -351,7 +362,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
 
                 writeSession.Delete(stored);
 
-                if (RoleLookup.KeyOf(stored) is { } storedNameKey && IsValidName(storedNameKey))
+                if (RoleLookup.KeyOf(stored) is { } storedNameKey && Conventions.CanUseKey(storedNameKey))
                 {
                     var nameReservation = await writeSession.Advanced.ClusterTransaction
                         .GetCompareExchangeValueAsync<string>(storedNameKey, cancellationToken);
@@ -385,7 +396,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                 _logger.LogInformation("Role {RoleId} is already deleted; releasing its leftovers", roleId);
                 // A copy without a name (a role saved outside the store) has no name reservation to release.
                 var nameKey = RoleLookup.KeyOf(role);
-                var nameReservation = nameKey != null && IsValidName(nameKey)
+                var nameReservation = nameKey != null && Conventions.CanUseKey(nameKey)
                     ? await writeSession.Advanced.ClusterTransaction
                         .GetCompareExchangeValueAsync<string>(nameKey, cancellationToken)
                     : null;
@@ -683,11 +694,10 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     private async Task<string> NewDocumentIdAsync(TRole role)
     {
         var id = await Store.Conventions.GenerateDocumentIdAsync(DatabaseName, role);
-        if (string.IsNullOrWhiteSpace(id) || !Conventions.CanReserve(id))
+        if (string.IsNullOrWhiteSpace(id) || !Conventions.CanUseRoleId(id))
         {
             throw new InvalidOperationException(
-                $"The ID convention returned '{id}'. Role IDs must be complete and can't end in '/' or '|': " +
-                "RavenDB doesn't accept such IDs in a cluster-wide transaction.");
+                $"The ID convention returned '{id}'. A role ID must be complete, and {Conventions.IdRequirement}.");
         }
 
         return id;
@@ -768,7 +778,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// </remarks>
     private async Task RemoveRoleFromUsersCoreAsync(string roleId, CancellationToken cancellationToken)
     {
-        var collection = Store.Conventions.GetCollectionName(typeof(TUser)).Replace("'", "\\'");
+        var collection = Store.Conventions.GetCollectionName(typeof(TUser)).Replace("\\", "\\\\").Replace("'", "\\'");
         var query = new IndexQuery
         {
             Query = $$"""
@@ -790,22 +800,15 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     }
 
     /// <summary>Evicts whichever instance the request session tracks for <paramref name="roleId"/>.</summary>
-    private async Task EvictFromRequestSessionAsync(string roleId, CancellationToken cancellationToken)
+    /// <remarks>Whatever type the session tracks it as, so it never throws after a write committed.</remarks>
+    private Task EvictFromRequestSessionAsync(string roleId, CancellationToken cancellationToken)
     {
-        if (!_session.Advanced.IsLoaded(roleId))
-        {
-            return;
-        }
-
-        var tracked = await _session.LoadAsync<TRole>(roleId, cancellationToken);
-        if (tracked != null)
-        {
-            _session.Advanced.Evict(tracked);
-        }
+        _session.EvictTracked(roleId);
+        return Task.CompletedTask;
     }
 
     /// <summary>False for names whose reservation key RavenDB would reject in a cluster-wide transaction.</summary>
-    private static bool IsValidName(string normalizedName) => Conventions.CanReserve(normalizedName);
+    private static bool IsValidName(string normalizedName) => Conventions.CanReserveRoleName(normalizedName);
 
     private static bool IsConcurrencyConflict(Exception e) =>
         e is ConcurrencyException or ClusterTransactionConcurrencyException;
