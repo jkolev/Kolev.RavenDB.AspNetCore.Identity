@@ -60,9 +60,10 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
     /// <inheritdoc />
     /// <remarks>
     /// Returns display names (<see cref="RavenIdentityRole.Name"/>), which role claims and
-    /// <c>[Authorize(Roles = ...)]</c> compare exactly. IDs whose role no longer exists are skipped. The roles are
-    /// loaded in one request through a short-lived session, so a user in many roles doesn't use up the request
-    /// session's request limit (30 by default).
+    /// <c>[Authorize(Roles = ...)]</c> compare exactly. IDs whose role no longer exists are skipped, and so are
+    /// retired IDs (a deleted role restored from a revision or a backup) and roles without a name. The roles are
+    /// loaded in one request, and their stamp values in another, through a short-lived session, so a user in many
+    /// roles doesn't use up the request session's request limit (30 by default).
     /// </remarks>
     public virtual async Task<IList<string>> GetRolesAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -77,11 +78,24 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
         // A listed ID that names a document of another collection isn't a role.
         var roles = session.OnlyInCollectionOf(await session.LoadAsync<TRole>(
             user.Roles.Distinct(StringComparer.OrdinalIgnoreCase), cancellationToken));
-        return user.Roles
+        var found = user.Roles
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Select(id => roles.FirstOrDefault(r => Conventions.SameId(r.Key, id)).Value)
-            .Where(role => role != null)
-            .Select(role => role!.Name ?? role.NormalizedName!)
+            .Select(id => roles.FirstOrDefault(r => Conventions.SameId(r.Key, id)))
+            .Where(p => p.Value != null)
+            .ToList();
+        if (found.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        var retired = await RoleLookup.RetiredIdsAsync(Session.Advanced.DocumentStore, DatabaseName,
+            found.Select(p => p.Key), cancellationToken);
+        return found
+            .Where(p => !retired.Contains(p.Key))
+            .Select(p => string.IsNullOrWhiteSpace(p.Value.Name) ? p.Value.NormalizedName : p.Value.Name)
+            // A role without a name would make a role claim with a null value, which fails sign-in.
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name!)
             .ToList();
     }
 

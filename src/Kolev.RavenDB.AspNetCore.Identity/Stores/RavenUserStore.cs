@@ -141,22 +141,20 @@ public class RavenUserStore<TUser> :
             throw new ArgumentException("The user needs a user name or an email address.", nameof(user));
         }
 
-        if (email is { } checkedEmail && !Conventions.CanReserve(checkedEmail.Value))
+        if (email is { } checkedEmail && !Conventions.CanReserveEmail(checkedEmail.Value))
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidEmail(user.Email));
         }
 
-        if (!Conventions.CanReserve(userName))
+        if (!Conventions.CanReserveUserName(userName))
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidUserName(user.UserName ?? userName));
         }
 
         var presetId = string.IsNullOrWhiteSpace(user.Id) ? null : user.Id;
-        if (presetId != null && !Conventions.CanReserve(presetId))
+        if (presetId != null && !Conventions.CanUseUserId(presetId))
         {
-            throw new ArgumentException(
-                $"The user ID '{presetId}' can't end in '/' or '|': RavenDB doesn't accept such IDs in a cluster-wide transaction.",
-                nameof(user));
+            throw new ArgumentException($"The user ID '{presetId}' {Conventions.IdRequirement}.", nameof(user));
         }
 
         var emailKey = email is { } normalized ? Conventions.CompareExchangeKeyFor(normalized.Value) : null;
@@ -170,7 +168,7 @@ public class RavenUserStore<TUser> :
             candidates.Add((emailKey, ErrorDescriber.DuplicateEmail(email!.Value.Value)));
         }
 
-        candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(userName)));
+        candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(user.UserName ?? userName)));
         candidates.AddRange(loginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
         candidates.AddRange(passkeyKeys.Select(k => (k, DuplicatePasskey())));
 
@@ -260,7 +258,8 @@ public class RavenUserStore<TUser> :
 
             _logger.LogInformation(e, "Email {Email}, user name {UserName}, a login or user ID {UserId} is already taken",
                 email?.Value, userName, presetId);
-            var error = await FindReservationConflictAsync(null, cancellationToken, candidates.ToArray());
+            // Values pointing at this ID belong to a create that took it meanwhile: that's the ID conflict below.
+            var error = await FindReservationConflictAsync(userId, cancellationToken, candidates.ToArray());
             if (error != null)
             {
                 return IdentityResult.Failed(error);
@@ -309,11 +308,10 @@ public class RavenUserStore<TUser> :
     private async Task<string> NewDocumentIdAsync(TUser user)
     {
         var id = await _session.Advanced.DocumentStore.Conventions.GenerateDocumentIdAsync(DatabaseName, user);
-        if (string.IsNullOrWhiteSpace(id) || !Conventions.CanReserve(id))
+        if (string.IsNullOrWhiteSpace(id) || !Conventions.CanUseUserId(id))
         {
             throw new InvalidOperationException(
-                $"The ID convention returned '{id}'. User IDs must be complete and can't end in '/' or '|': " +
-                "RavenDB doesn't accept such IDs in a cluster-wide transaction.");
+                $"The ID convention returned '{id}'. A user ID must be complete, and {Conventions.IdRequirement}.");
         }
 
         return id;
@@ -323,10 +321,23 @@ public class RavenUserStore<TUser> :
     /// <remarks>
     /// Returns ConcurrencyFailure if the user was changed since it was loaded. Clearing the email address releases
     /// its reservation. Missing email and user name reservations are created, which backfills users saved outside the
-    /// store. Changing the email address or user name to one ending in <c>/</c> or <c>|</c> returns
-    /// InvalidEmail or InvalidUserName, as in <see cref="CreateAsync"/>.
+    /// store. Changing the email address or user name to one ending in <c>/</c> or <c>|</c>, or too long for a
+    /// reservation key, returns InvalidEmail or InvalidUserName, as in <see cref="CreateAsync"/>. On success or
+    /// failure, the request session stops tracking the user, so a later save there can't write the rejected changes
+    /// (or an old copy) without their reservations.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TUser user, CancellationToken cancellationToken)
+    {
+        var result = await UpdateCoreAsync(user, cancellationToken);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(user.Id))
+        {
+            await EvictFromRequestSessionAsync(user.Id, CancellationToken.None);
+        }
+
+        return result;
+    }
+
+    private async Task<IdentityResult> UpdateCoreAsync(TUser user, CancellationToken cancellationToken)
     {
         ThrowIfNullDisposedCancelled(user, cancellationToken);
 
@@ -377,7 +388,7 @@ public class RavenUserStore<TUser> :
         var oldEmail = string.IsNullOrWhiteSpace(stored.Email) ? (NormalizedEmail?)null : new NormalizedEmail(stored.Email);
         var newEmail = string.IsNullOrWhiteSpace(user.Email) ? (NormalizedEmail?)null : new NormalizedEmail(user.Email);
         var emailChanged = oldEmail != newEmail;
-        if (emailChanged && newEmail is { } changedEmail && !Conventions.CanReserve(changedEmail.Value))
+        if (emailChanged && newEmail is { } changedEmail && !Conventions.CanReserveEmail(changedEmail.Value))
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidEmail(user.Email));
         }
@@ -388,7 +399,7 @@ public class RavenUserStore<TUser> :
         var userNameChanged = string.IsNullOrWhiteSpace(oldUserName) ||
             !string.Equals(Conventions.UserNameCompareExchangeKeyFor(oldUserName),
                 Conventions.UserNameCompareExchangeKeyFor(user.UserName), StringComparison.Ordinal);
-        var canReserveUserName = Conventions.CanReserve(user.UserName);
+        var canReserveUserName = Conventions.CanReserveUserName(user.UserName);
         if (userNameChanged && !canReserveUserName)
         {
             var error = ErrorDescriber.InvalidUserName(user.UserName);
@@ -405,7 +416,7 @@ public class RavenUserStore<TUser> :
 
         // Ensure the current email's reservation exists, like the user name's below; this backfills users saved
         // without one. A legacy email that can't be reserved (it ends in '/' or '|') is left without one.
-        if (emailKey != null && Conventions.CanReserve(newEmail!.Value.Value))
+        if (emailKey != null && Conventions.CanReserveEmail(newEmail!.Value.Value))
         {
             var emailReservation = await writeSession.Advanced.ClusterTransaction
                 .GetCompareExchangeValueAsync<string>(emailKey, cancellationToken);
@@ -612,8 +623,10 @@ public class RavenUserStore<TUser> :
         }
         else if (stampReservation.Value == Conventions.DeletedStampValue)
         {
-            // A user saved again outside the store after its delete; the document's stamp matched above. Keep the
-            // value, as the delete of a user without one leaves it.
+            // A user saved again outside the store after its delete; the document's stamp matched above. Delete the
+            // value by index: an update that read it, and would replace it, then fails instead of writing the user
+            // back. One that starts later finds no document.
+            writeSession.Advanced.ClusterTransaction.DeleteCompareExchangeValue(stampReservation);
         }
         else if (!string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
         {
@@ -1344,18 +1357,11 @@ public class RavenUserStore<TUser> :
 
     /// <summary>Evicts whichever instance the request session tracks for <paramref name="userId"/>.</summary>
     /// <remarks>The tracked instance may not be the caller's, so it is looked up by ID (no server request).</remarks>
-    private async Task EvictFromRequestSessionAsync(string userId, CancellationToken cancellationToken)
+    /// <remarks>Whatever type the session tracks it as, so it never throws after a write committed.</remarks>
+    private Task EvictFromRequestSessionAsync(string userId, CancellationToken cancellationToken)
     {
-        if (!_session.Advanced.IsLoaded(userId))
-        {
-            return;
-        }
-
-        var tracked = await _session.LoadAsync<TUser>(userId, cancellationToken);
-        if (tracked != null)
-        {
-            _session.Advanced.Evict(tracked);
-        }
+        _session.EvictTracked(userId);
+        return Task.CompletedTask;
     }
 
     private static bool IsConcurrencyConflict(Exception e) =>
@@ -1418,7 +1424,7 @@ public class RavenUserStore<TUser> :
 
         keys.UnionWith(LoginKeysFor(user));
         keys.UnionWith(PasskeyKeysFor(user));
-        keys.RemoveWhere(k => !Conventions.CanReserve(k));
+        keys.RemoveWhere(k => !Conventions.CanUseKey(k));
         return keys;
     }
 

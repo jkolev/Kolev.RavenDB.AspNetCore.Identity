@@ -198,7 +198,8 @@ public class RequestSessionAndRestoredDataTests : IdentityTestBase
         }
 
         Assert.Null(await LoadFresh(userId));
-        Assert.Equal("deleted", await CompareExchangeValueOf(Conventions.ConcurrencyStampCompareExchangeKeyFor(userId)));
+        // Deleted by index, so an update racing the delete fails; user IDs can be reused.
+        Assert.Null(await CompareExchangeValueOf(Conventions.ConcurrencyStampCompareExchangeKeyFor(userId)));
     }
 
     // --- Releasing a removed role ---

@@ -37,6 +37,35 @@ public static class Conventions
     /// </summary>
     internal static bool CanReserve(string value) => !value.EndsWith('/') && !value.EndsWith('|');
 
+    /// <summary>The longest compare/exchange key RavenDB accepts, in UTF-8 bytes.</summary>
+    internal const int MaxKeyBytes = 512;
+
+    /// <summary>True if RavenDB accepts <paramref name="key"/>: it ends well and is at most 512 UTF-8 bytes.</summary>
+    internal static bool CanUseKey(string key) => CanReserve(key) && Encoding.UTF8.GetByteCount(key) <= MaxKeyBytes;
+
+    /// <summary>True if an email can be reserved: its <c>emails/</c> key ends well and fits.</summary>
+    internal static bool CanReserveEmail(string email) => CanReserve(email) && CanUseKey(CompareExchangeKeyFor(email));
+
+    /// <summary>True if a user name can be reserved: its <c>usernames/</c> key ends well and fits.</summary>
+    internal static bool CanReserveUserName(string userName) =>
+        CanReserve(userName) && CanUseKey(UserNameCompareExchangeKeyFor(userName));
+
+    /// <summary>True if a role name can be reserved: its <c>roles/</c> key ends well and fits.</summary>
+    internal static bool CanReserveRoleName(string normalizedRoleName) =>
+        CanReserve(normalizedRoleName) && CanUseKey(RoleNameCompareExchangeKeyFor(normalizedRoleName));
+
+    /// <summary>True if a user ID can be used: it ends well and its <c>userstamps/</c> key fits.</summary>
+    internal static bool CanUseUserId(string id) => CanReserve(id) && CanUseKey(ConcurrencyStampCompareExchangeKeyFor(id));
+
+    /// <summary>True if a role ID can be used: it ends well and its <c>rolestamps/</c> key fits.</summary>
+    internal static bool CanUseRoleId(string id) =>
+        CanReserve(id) && CanUseKey(RoleConcurrencyStampCompareExchangeKeyFor(id));
+
+    /// <summary>Why an ID failed <see cref="CanUseUserId"/> or <see cref="CanUseRoleId"/>.</summary>
+    internal const string IdRequirement =
+        "can't end in '/' or '|' (RavenDB doesn't accept such IDs in a cluster-wide transaction), and its stamp " +
+        "key must fit RavenDB's 512-byte compare/exchange key limit";
+
     /// <summary>
     /// The stamp value of a deleted role, and of a deleted user that had none. An update that found no stamp value
     /// then fails instead of creating one and writing the document back. A new user with the ID takes it over; a role
