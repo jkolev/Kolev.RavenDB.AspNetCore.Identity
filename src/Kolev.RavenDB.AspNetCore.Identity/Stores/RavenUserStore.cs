@@ -353,7 +353,10 @@ public class RavenUserStore<TUser> :
         var stampKey = Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id);
         var stampReservation = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValueAsync<string>(stampKey, cancellationToken);
-        if (stampReservation != null &&
+        // A "deleted" value with the document present: a user saved again outside the store after its delete (a
+        // seeder, say). Treat it like a missing value; replacing it below is conditional on its index.
+        var leftByDelete = stampReservation?.Value == Conventions.DeletedStampValue;
+        if (stampReservation != null && !leftByDelete &&
             !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
@@ -361,7 +364,7 @@ public class RavenUserStore<TUser> :
 
         // Without a stamp value, nothing shows a delete that committed but that this node hasn't applied yet; creating
         // the value would then write the user back. Check again once earlier cluster-wide transactions are applied.
-        if (stampReservation == null &&
+        if ((stampReservation == null || leftByDelete) &&
             !await ClusterTransactionBarrier.ExistsAfterBarrierAsync(_session.Advanced.DocumentStore, DatabaseName,
                 user.Id, cancellationToken))
         {
@@ -607,6 +610,11 @@ public class RavenUserStore<TUser> :
             writeSession.Advanced.ClusterTransaction.CreateCompareExchangeValue(
                 Conventions.ConcurrencyStampCompareExchangeKeyFor(user.Id!), Conventions.DeletedStampValue);
         }
+        else if (stampReservation.Value == Conventions.DeletedStampValue)
+        {
+            // A user saved again outside the store after its delete; the document's stamp matched above. Keep the
+            // value, as the delete of a user without one leaves it.
+        }
         else if (!string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
@@ -664,7 +672,7 @@ public class RavenUserStore<TUser> :
             throw new InvalidOperationException($"User '{userId}' still exists; delete it with UserManager.DeleteAsync.");
         }
 
-        var released = await ReservationCleanup.ReleaseAsync(store, DatabaseName, userId,
+        var (released, _) = await ReservationCleanup.ReleaseAsync(store, DatabaseName, userId,
             [
                 Conventions.EmailReservationKeyPrefix, Conventions.UserNameReservationKeyPrefix,
                 Conventions.LoginReservationKeyPrefix, Conventions.PasskeyReservationKeyPrefix
@@ -1466,6 +1474,7 @@ public class RavenUserStore<TUser> :
         CancellationToken cancellationToken, params (string Key, IdentityError Error)[] candidates)
     {
         var operations = _session.Advanced.DocumentStore.Operations.ForDatabase(DatabaseName);
+        var held = new List<(CompareExchangeValue<string> Reservation, IdentityError Error)>();
         foreach (var (key, error) in candidates)
         {
             var reservation = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
@@ -1473,11 +1482,19 @@ public class RavenUserStore<TUser> :
             // An empty value is a placeholder, which nobody owns.
             if (reservation != null && !string.IsNullOrEmpty(reservation.Value) && !Conventions.SameId(reservation.Value, userId))
             {
-                return error;
+                held.Add((reservation, error));
             }
         }
 
-        return null;
+        if (held.Count == 0)
+        {
+            return null;
+        }
+
+        // A stale reservation (its owner is gone or no longer has the value) isn't a conflict: the failed save had
+        // claimed it, so something else made the save fail.
+        var stale = await StaleReservationKeysAsync(held.Select(h => h.Reservation), cancellationToken);
+        return held.FirstOrDefault(h => !stale.Contains(h.Reservation.Key)).Error;
     }
 
     /// <summary>

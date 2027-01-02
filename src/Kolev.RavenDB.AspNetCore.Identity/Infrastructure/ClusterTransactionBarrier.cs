@@ -30,8 +30,8 @@ internal static class ClusterTransactionBarrier
     /// </summary>
     /// <returns>
     /// The barrier's cluster index: every compare/exchange value with a higher index was written after the barrier.
-    /// <see cref="long.MaxValue"/> if it couldn't be read.
     /// </returns>
+    /// <exception cref="InvalidOperationException">The barrier's value couldn't be read back, so there's no index.</exception>
     public static async Task<long> AwaitAsync(IDocumentStore store, string database, CancellationToken cancellationToken)
     {
         var key = KeyPrefix + Guid.NewGuid().ToString("N");
@@ -52,7 +52,9 @@ internal static class ClusterTransactionBarrier
             token: CancellationToken.None);
         if (value == null)
         {
-            return long.MaxValue;
+            // Callers compare values to this index to leave newer ones alone; guessing would release them.
+            throw new InvalidOperationException(
+                $"The cluster-wide barrier value '{key}' was gone right after it was written; try again.");
         }
 
         await operations.SendAsync(new DeleteCompareExchangeValueOperation<string>(key, value.Index),

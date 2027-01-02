@@ -247,10 +247,11 @@ public class ForeignDocumentAndRetiredIdTests : IdentityTestBase
         {
             var restored = (await Roles(scope).FindByIdAsync("TestRoles/admin"))!;
 
-            // Updates stay blocked: the ID is retired.
+            // Updates stay blocked, with an error that says why: the ID is retired.
             restored.Description = "changed";
-            Assert.Contains((await Roles(scope).UpdateAsync(restored)).Errors,
-                e => e.Code == nameof(IdentityErrorDescriber.ConcurrencyFailure));
+            var error = Assert.Single((await Roles(scope).UpdateAsync(restored)).Errors);
+            Assert.Equal(RavenRoleStore<TestRole, TestUser>.RoleIdRetiredCode, error.Code);
+            Assert.Contains("create it again", error.Description);
 
             restored = (await Roles(scope).FindByIdAsync("TestRoles/admin"))!;
             AssertSucceeded(await Roles(scope).DeleteAsync(restored));
