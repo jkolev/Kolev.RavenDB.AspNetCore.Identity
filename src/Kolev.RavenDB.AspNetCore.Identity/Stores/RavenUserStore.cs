@@ -342,7 +342,7 @@ public class RavenUserStore<TUser> :
 
         using var writeSession = OpenClusterWideSession();
 
-        var stored = await writeSession.LoadAsync<TUser>(user.Id, cancellationToken);
+        var stored = writeSession.InCollectionOf(await writeSession.LoadAsync<TUser>(user.Id, cancellationToken));
         if (stored == null || !string.Equals(stored.ConcurrencyStamp, user.ConcurrencyStamp, StringComparison.Ordinal))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
@@ -584,7 +584,7 @@ public class RavenUserStore<TUser> :
 
         using var writeSession = OpenClusterWideSession();
 
-        var stored = await writeSession.LoadAsync<TUser>(user.Id, cancellationToken);
+        var stored = writeSession.InCollectionOf(await writeSession.LoadAsync<TUser>(user.Id, cancellationToken));
         if (stored == null)
         {
             return await ReleaseLeftoversAsync(writeSession, user, cancellationToken);
@@ -654,9 +654,12 @@ public class RavenUserStore<TUser> :
         ThrowIfDisposedOrCancelled(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
-        // After the barrier, so a user created moments ago isn't taken for a removed one.
+        // After the barrier, so a user created moments ago isn't taken for a removed one. Values written after it
+        // belong to a user created again with this ID, and are left alone.
         var store = _session.Advanced.DocumentStore;
-        if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken))
+        var (exists, barrierIndex) =
+            await ClusterTransactionBarrier.CheckExistsAfterBarrierAsync(store, DatabaseName, userId, cancellationToken);
+        if (exists)
         {
             throw new InvalidOperationException($"User '{userId}' still exists; delete it with UserManager.DeleteAsync.");
         }
@@ -666,7 +669,7 @@ public class RavenUserStore<TUser> :
                 Conventions.EmailReservationKeyPrefix, Conventions.UserNameReservationKeyPrefix,
                 Conventions.LoginReservationKeyPrefix, Conventions.PasskeyReservationKeyPrefix
             ],
-            Conventions.ConcurrencyStampCompareExchangeKeyFor(userId), cancellationToken);
+            Conventions.ConcurrencyStampCompareExchangeKeyFor(userId), barrierIndex, cancellationToken);
         _logger.LogInformation("Released {Count} values left by removed user {UserId}", released, userId);
         return released;
     }
@@ -1438,8 +1441,8 @@ public class RavenUserStore<TUser> :
         var store = _session.Advanced.DocumentStore;
         await ClusterTransactionBarrier.AwaitAsync(store, DatabaseName, cancellationToken);
         using var session = store.OpenAsyncSession(DatabaseName);
-        var owners = await session.LoadAsync<TUser>(held.Select(r => r.Value).Distinct(StringComparer.OrdinalIgnoreCase),
-            cancellationToken);
+        var owners = session.OnlyInCollectionOf(await session.LoadAsync<TUser>(
+            held.Select(r => r.Value).Distinct(StringComparer.OrdinalIgnoreCase), cancellationToken));
         foreach (var reservation in held)
         {
             var owner = owners.FirstOrDefault(o => Conventions.SameId(o.Key, reservation.Value)).Value;

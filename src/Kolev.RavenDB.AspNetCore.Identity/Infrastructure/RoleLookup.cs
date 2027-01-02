@@ -37,7 +37,7 @@ internal static class RoleLookup
         using var session = store.OpenAsyncSession(database);
         if (roleId != null)
         {
-            var role = await session.LoadAsync<TRole>(roleId, cancellationToken);
+            var role = session.InCollectionOf(await session.LoadAsync<TRole>(roleId, cancellationToken));
             if (role != null && HasName(role, normalizedRoleName))
             {
                 return role;

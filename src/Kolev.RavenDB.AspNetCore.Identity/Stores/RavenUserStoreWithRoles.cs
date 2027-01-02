@@ -74,8 +74,9 @@ public class RavenUserStore<TUser, TRole> : RavenUserStore<TUser>, IUserRoleStor
 
         // A short-lived session also finds a role whose ID the request session recorded as missing.
         using var session = Session.Advanced.DocumentStore.OpenAsyncSession(DatabaseName);
-        var roles = await session.LoadAsync<TRole>(user.Roles.Distinct(StringComparer.OrdinalIgnoreCase),
-            cancellationToken);
+        // A listed ID that names a document of another collection isn't a role.
+        var roles = session.OnlyInCollectionOf(await session.LoadAsync<TRole>(
+            user.Roles.Distinct(StringComparer.OrdinalIgnoreCase), cancellationToken));
         return user.Roles
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(id => roles.FirstOrDefault(r => Conventions.SameId(r.Key, id)).Value)
