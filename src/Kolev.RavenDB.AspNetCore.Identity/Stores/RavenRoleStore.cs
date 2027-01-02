@@ -75,7 +75,10 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// returns <see cref="DuplicateRoleIdCode"/>, and an ID ending in <c>/</c> or <c>|</c> throws
     /// <see cref="ArgumentException"/>. If the save fails with an exception
     /// other than a conflict, the new ID and stamp stay on the role, because the save may have committed; a retry
-    /// then returns DuplicateRoleId if it did.
+    /// then returns DuplicateRoleId if it did. A name held by a role of another collection (another role type sharing
+    /// the database) is never taken over. An instance whose type the store's conventions put in another collection
+    /// than <typeparamref name="TRole"/>'s (a subclass, by default) throws <see cref="InvalidOperationException"/>, as
+    /// the store couldn't find it; so does an update of one.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -85,6 +88,8 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidRoleName(role.Name ?? normalizedName));
         }
+
+        ThrowIfNotInRoleCollection(role);
 
         var presetId = string.IsNullOrWhiteSpace(role.Id) ? null : role.Id;
         if (presetId != null && !Conventions.CanUseRoleId(presetId))
@@ -187,6 +192,7 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         ThrowIfNullDisposedCancelled(role, cancellationToken);
         var roleId = IdOf(role);
         var normalizedName = NormalizedNameOf(role);
+        ThrowIfNotInRoleCollection(role);
 
         using var writeSession = OpenClusterWideSession();
 
@@ -319,7 +325,9 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// delete outside the store) releases its name reservation if it still points at it, retires the ID, reruns the
     /// cleanup and returns Success. It returns ConcurrencyFailure instead, and touches nothing, if a role with this ID
     /// exists again or its values changed meanwhile. A deleted role that comes back (restored from a revision or a
-    /// backup) keeps its retired ID; a current copy of it can be deleted again.
+    /// backup) keeps its retired ID; a current copy of it can be deleted again. If the save fails with an exception
+    /// other than a conflict, the delete may have committed: the request session stops tracking the role, the
+    /// exception is rethrown, and the members are left for a retry with the same copy to clean up.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -380,6 +388,13 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                 {
                     _logger.LogInformation(e, "Concurrency conflict deleting role {RoleId}", roleId);
                     return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                }
+                catch
+                {
+                    // A timeout or a dropped connection: the delete may have committed, so evict the request
+                    // session's copy. Members are left alone; a retry with this copy releases them.
+                    await EvictFromRequestSessionAsync(roleId, CancellationToken.None);
+                    throw;
                 }
             }
             else
@@ -443,6 +458,11 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
                         // members.
                         _logger.LogInformation(e, "Leftovers of role {RoleId} changed while releasing them", roleId);
                         return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+                    }
+                    catch
+                    {
+                        await EvictFromRequestSessionAsync(roleId, CancellationToken.None);
+                        throw;
                     }
                 }
             }
@@ -678,8 +698,15 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         }
 
         await ClusterTransactionBarrier.AwaitAsync(Store, DatabaseName, cancellationToken);
-        using var session = Store.OpenAsyncSession(DatabaseName);
-        var owner = session.InCollectionOf(await session.LoadAsync<TRole>(reservation.Value, cancellationToken));
+        var (owners, foreign) = await SessionExtensions.LoadOwnersAsync<TRole>(Store, DatabaseName,
+            [reservation.Value], cancellationToken);
+        if (foreign.Contains(reservation.Value))
+        {
+            // Another role type in the same database (reservation keys don't name the type): it stays held.
+            return false;
+        }
+
+        owners.TryGetValue(reservation.Value, out var owner);
         if (owner != null && string.Equals(RoleLookup.KeyOf(owner), reservation.Key, StringComparison.Ordinal))
         {
             return false;
@@ -822,6 +849,24 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         }
 
         return name;
+    }
+
+    /// <summary>
+    /// Throws if the store's conventions put <paramref name="role"/>'s type in another collection than
+    /// <typeparamref name="TRole"/>'s, where the store, which reads and writes <typeparamref name="TRole"/>'s
+    /// collection, couldn't find it.
+    /// </summary>
+    private void ThrowIfNotInRoleCollection(TRole role)
+    {
+        var collection = Store.Conventions.GetCollectionName(role.GetType());
+        var expected = Store.Conventions.GetCollectionName(typeof(TRole));
+        if (!string.Equals(collection, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"A {role.GetType().Name} is saved in the '{collection}' collection, but this store reads roles from " +
+                $"'{expected}'. Register the stores for {role.GetType().Name}, or map it to '{expected}' with the " +
+                "store's FindCollectionName convention.");
+        }
     }
 
     private static string IdOf(TRole role) =>
