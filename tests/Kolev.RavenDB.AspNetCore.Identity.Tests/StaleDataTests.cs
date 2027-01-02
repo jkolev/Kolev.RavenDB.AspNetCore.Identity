@@ -404,6 +404,29 @@ public class StaleDataTests : IdentityTestBase
         }
     }
 
+    [Fact]
+    public async Task ConventionId_OfADeletedRole_SaysTheConventionCantReuseIt()
+    {
+        using var store = StoreWithDisplayNameIds();
+        await using var services = ServicesFor(store);
+        await using (var scope = services.CreateAsyncScope())
+        {
+            var roles = scope.ServiceProvider.GetRequiredService<RoleManager<TestRole>>();
+            var role = new TestRole { Name = "Admin", Description = "x" };
+            Assert.True((await roles.CreateAsync(role)).Succeeded);
+            Assert.True((await roles.DeleteAsync(role)).Succeeded);
+        }
+
+        await using (var scope = services.CreateAsyncScope())
+        {
+            var result = await scope.ServiceProvider.GetRequiredService<RoleManager<TestRole>>()
+                .CreateAsync(new TestRole { Name = "Admin", Description = "x" });
+            var error = Assert.Single(result.Errors);
+            Assert.Equal(RavenRoleStore<TestRole, TestUser>.DuplicateRoleIdCode, error.Code);
+            Assert.Contains("ID convention", error.Description);
+        }
+    }
+
     // --- Owner IDs ignore case ---
 
     [Fact]

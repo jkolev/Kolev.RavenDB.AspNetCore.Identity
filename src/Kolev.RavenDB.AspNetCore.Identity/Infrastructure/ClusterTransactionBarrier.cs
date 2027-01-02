@@ -28,7 +28,11 @@ internal static class ClusterTransactionBarrier
     /// <summary>
     /// Commits a cluster-wide transaction that creates a short-lived value, then deletes the value.
     /// </summary>
-    public static async Task AwaitAsync(IDocumentStore store, string database, CancellationToken cancellationToken)
+    /// <returns>
+    /// The barrier's cluster index: every compare/exchange value with a higher index was written after the barrier.
+    /// <see cref="long.MaxValue"/> if it couldn't be read.
+    /// </returns>
+    public static async Task<long> AwaitAsync(IDocumentStore store, string database, CancellationToken cancellationToken)
     {
         var key = KeyPrefix + Guid.NewGuid().ToString("N");
         using (var session = store.OpenAsyncSession(new SessionOptions
@@ -46,21 +50,29 @@ internal static class ClusterTransactionBarrier
         var operations = store.Operations.ForDatabase(database);
         var value = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(key),
             token: CancellationToken.None);
-        if (value != null)
+        if (value == null)
         {
-            await operations.SendAsync(new DeleteCompareExchangeValueOperation<string>(key, value.Index),
-                token: CancellationToken.None);
+            return long.MaxValue;
         }
+
+        await operations.SendAsync(new DeleteCompareExchangeValueOperation<string>(key, value.Index),
+            token: CancellationToken.None);
+        return value.Index;
     }
 
     /// <summary>
     /// Runs the barrier, then checks through a new session whether <paramref name="id"/> exists.
     /// </summary>
     public static async Task<bool> ExistsAfterBarrierAsync(IDocumentStore store, string database, string id,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        (await CheckExistsAfterBarrierAsync(store, database, id, cancellationToken)).Exists;
+
+    /// <summary>Like <see cref="ExistsAfterBarrierAsync"/>, also returning the barrier's index.</summary>
+    public static async Task<(bool Exists, long BarrierIndex)> CheckExistsAfterBarrierAsync(IDocumentStore store,
+        string database, string id, CancellationToken cancellationToken)
     {
-        await AwaitAsync(store, database, cancellationToken);
+        var barrierIndex = await AwaitAsync(store, database, cancellationToken);
         using var session = store.OpenAsyncSession(database);
-        return await session.Advanced.ExistsAsync(id, cancellationToken);
+        return (await session.Advanced.ExistsAsync(id, cancellationToken), barrierIndex);
     }
 }
