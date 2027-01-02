@@ -124,7 +124,7 @@ public class RoleIdAndLegacyDataTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task PresetIdCreate_LosingOnTheName_ReleasesItsReservationOfTheId()
+    public async Task PresetIdCreate_LosingOnTheName_LeavesTheIdFree()
     {
         await using (var scope = NewScope())
         {
@@ -152,56 +152,10 @@ public class RoleIdAndLegacyDataTests : IdentityTestBase
         }
     }
 
-    [Fact]
-    public async Task PresetIdCreate_WhileAnotherCreateHoldsTheId_SaysSo()
-    {
-        // A create that reserved the ID and hasn't finished, or was interrupted.
-        await Store.Operations.SendAsync(new PutCompareExchangeValueOperation<string>(
-            Conventions.RoleConcurrencyStampCompareExchangeKeyFor("TestRoles/admin"), "pending:abc", 0));
-
-        await using var scope = NewScope();
-        var result = await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/admin", Name = "Admin" });
-
-        var error = Assert.Single(result.Errors);
-        Assert.Equal(RavenRoleStore<TestRole, TestUser>.DuplicateRoleIdCode, error.Code);
-        Assert.Contains("in progress", error.Description);
-    }
-
     // --- Membership cleanup and stale user copies ---
 
     [Fact]
-    public async Task StaleUserSave_AfterTheRoleIsDeletedAndRecreatedWithItsId_FailsAndGrantsNothing()
-    {
-        var userId = await CreateUserAsync("alice@example.com", userName: "alice");
-        await using (var scope = NewScope())
-        {
-            AssertSucceeded(await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/ops", Name = "Ops" }));
-            var users = Users(scope);
-            AssertSucceeded(await users.AddToRoleAsync((await users.FindByIdAsync(userId))!, "Ops"));
-        }
-
-        // A long-running job holds a copy of the user across the delete and the new create.
-        await using var job = NewScope();
-        var staleCopy = (await Users(job).FindByIdAsync(userId))!;
-
-        await using (var scope = NewScope())
-        {
-            AssertSucceeded(await Roles(scope).DeleteAsync((await Roles(scope).FindByIdAsync("TestRoles/ops"))!));
-            AssertSucceeded(await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/ops", Name = "Ops" }));
-        }
-
-        var saved = await Users(job).SetPhoneNumberAsync(staleCopy, "555-0100");
-        Assert.Contains(saved.Errors, e => e.Code == nameof(IdentityErrorDescriber.ConcurrencyFailure));
-
-        await using (var scope = NewScope())
-        {
-            var users = Users(scope);
-            Assert.False(await users.IsInRoleAsync((await users.FindByIdAsync(userId))!, "Ops"));
-        }
-    }
-
-    [Fact]
-    public async Task DeleteRole_RemovesItFromAUserWithoutAStampValue_AndGivesThemOne()
+    public async Task DeleteRole_RemovesItFromAUserWithoutAStampValue()
     {
         var userId = await CreateUserAsync("alice@example.com", userName: "alice");
         await using (var scope = NewScope())
@@ -219,9 +173,9 @@ public class RoleIdAndLegacyDataTests : IdentityTestBase
             AssertSucceeded(await Roles(scope).DeleteAsync((await Roles(scope).FindByNameAsync("Ops"))!));
         }
 
-        var user = (await LoadFresh(userId))!;
-        Assert.Empty(user.Roles);
-        Assert.Equal(user.ConcurrencyStamp, (await CompareExchangeValueOf(stampKey))!.Value);
+        Assert.Empty((await LoadFresh(userId))!.Roles);
+        // The cleanup doesn't create one; the user's next update through the store does.
+        Assert.Null(await CompareExchangeValueOf(stampKey));
     }
 
     // --- Roles saved outside the store ---
@@ -374,7 +328,7 @@ public class RoleIdAndLegacyDataTests : IdentityTestBase
     }
 
     [Fact]
-    public async Task RoleWithoutAStampValue_OnceDeleted_LetsANewRoleTakeItsId()
+    public async Task RoleWithoutAStampValue_OnceDeleted_RetiresItsId()
     {
         await SeedRoleAsync("TestRoles/seeded", "Admin");
 
@@ -388,8 +342,8 @@ public class RoleIdAndLegacyDataTests : IdentityTestBase
 
         await using (var scope = NewScope())
         {
-            AssertSucceeded(await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/seeded", Name = "Admin" }));
-            Assert.Equal("TestRoles/seeded", (await Roles(scope).FindByNameAsync("Admin"))?.Id);
+            var result = await Roles(scope).CreateAsync(new TestRole { Id = "TestRoles/seeded", Name = "Admin" });
+            Assert.Contains(result.Errors, e => e.Code == RavenRoleStore<TestRole, TestUser>.DuplicateRoleIdCode);
         }
     }
 
