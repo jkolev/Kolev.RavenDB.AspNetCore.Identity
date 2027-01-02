@@ -16,8 +16,11 @@ internal static class ReservationCleanup
     /// index above <paramref name="maxIndex"/> (the barrier that showed the owner missing) are left alone too: they
     /// were written afterwards, by a user or role created again with that ID.
     /// </summary>
-    /// <returns>The number of values deleted or retired.</returns>
-    public static async Task<int> ReleaseAsync(IDocumentStore store, string database, string ownerId,
+    /// <returns>
+    /// The number of values deleted or retired, and whether the stamp value belongs to a user or role created again
+    /// with the ID (written after the barrier, or changed before it could be retired).
+    /// </returns>
+    public static async Task<(int Released, bool IdTakenAgain)> ReleaseAsync(IDocumentStore store, string database, string ownerId,
         IEnumerable<string> prefixes, string stampKey, long maxIndex, CancellationToken cancellationToken,
         bool retireStamp = false)
     {
@@ -44,11 +47,13 @@ internal static class ReservationCleanup
 
         var stamp = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(stampKey),
             token: cancellationToken);
+        var idTakenAgain = false;
         if (stamp != null && stamp.Index > maxIndex)
         {
             // Written after the barrier, by a user or role created again with this ID.
             stamp = null;
             retireStamp = false;
+            idTakenAgain = true;
         }
 
         var released = 0;
@@ -62,6 +67,13 @@ internal static class ReservationCleanup
                 if (result.Successful)
                 {
                     released++;
+                }
+                else
+                {
+                    // Changed meanwhile: by a create with this ID, or by another release that retired it too.
+                    var now = await operations.SendAsync(new GetCompareExchangeValueOperation<string>(stampKey),
+                        token: cancellationToken);
+                    idTakenAgain = now?.Value != Conventions.DeletedStampValue;
                 }
             }
         }
@@ -80,6 +92,6 @@ internal static class ReservationCleanup
             }
         }
 
-        return released;
+        return (released, idTakenAgain);
     }
 }

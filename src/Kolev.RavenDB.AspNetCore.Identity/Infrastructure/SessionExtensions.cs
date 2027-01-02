@@ -1,5 +1,6 @@
 using Raven.Client;
 using Raven.Client.Documents.Session;
+using Sparrow.Json;
 
 namespace Kolev.RavenDB.AspNetCore.Identity.Infrastructure;
 
@@ -14,32 +15,55 @@ internal static class SessionExtensions
     /// false without asking the server. The stores create documents through their own sessions, so a lookup before a
     /// create (as <c>RoleValidator</c> does) would hide the new document from the rest of the request. An ID this
     /// session already recorded as missing is read through a short-lived session instead, so the document it returns
-    /// isn't tracked by this one. Costs one extra existence check the first time an existing document is loaded.
-    /// A document from another collection is returned as null (see <see cref="InCollectionOf{T}"/>).
+    /// isn't tracked by this one.
+    /// <para>
+    /// A document from another collection (see <see cref="InCollectionOf{T}"/>) is returned as null and never tracked by
+    /// this session, so an ID from a request (such as a role's or an order's) can't make a later save of this session
+    /// write it back in <typeparamref name="T"/>'s shape. So the first load of an ID reads it through a short-lived
+    /// session first, in place of the existence check; the second read is answered from the HTTP cache.
+    /// </para>
     /// </remarks>
     public static async Task<T?> LoadIfExistsAsync<T>(this IAsyncDocumentSession session, string id,
         CancellationToken cancellationToken)
         where T : class
     {
+        var database = (session as InMemoryDocumentSessionOperations)?.DatabaseName ??
+            session.Advanced.DocumentStore.Database;
         if (session.Advanced.IsLoaded(id))
         {
             if (!IsRecordedAsMissing(session, id))
             {
-                return session.InCollectionOf(await session.LoadAsync<T>(id, cancellationToken));
+                // Tracked as another type (loaded by the app, say) would throw on a typed load.
+                return TrackedEntity(session, id) is T tracked ? session.InCollectionOf(tracked) : null;
             }
 
-            var database = (session as InMemoryDocumentSessionOperations)?.DatabaseName ??
-                session.Advanced.DocumentStore.Database;
             using var fresh = session.Advanced.DocumentStore.OpenAsyncSession(database);
             return fresh.InCollectionOf(await fresh.LoadAsync<T>(id, cancellationToken));
         }
 
-        if (!await session.Advanced.ExistsAsync(id, cancellationToken))
+        // Read the raw document through a short-lived session, so a missing or foreign one is never tracked here.
+        using (var probe = session.Advanced.DocumentStore.OpenAsyncSession(database))
         {
-            return null;
+            var raw = await probe.LoadAsync<BlittableJsonReaderObject>(id, cancellationToken);
+            if (raw == null || !IsInCollectionOf<T>(probe, raw))
+            {
+                return null;
+            }
         }
 
         return session.InCollectionOf(await session.LoadAsync<T>(id, cancellationToken));
+    }
+
+    private static object? TrackedEntity(IAsyncDocumentSession session, string id) =>
+        session.Advanced.GetTrackedEntities()
+            .FirstOrDefault(e => string.Equals(e.Key, id, StringComparison.OrdinalIgnoreCase)).Value?.Entity;
+
+    private static bool IsInCollectionOf<T>(IAsyncDocumentSession session, object entity)
+    {
+        var expected = session.Advanced.DocumentStore.Conventions.GetCollectionName(typeof(T));
+        var metadata = session.Advanced.GetMetadataFor(entity);
+        return metadata.TryGetValue(Constants.Documents.Metadata.Collection, out var collection) &&
+               string.Equals(collection?.ToString(), expected, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -53,17 +77,7 @@ internal static class SessionExtensions
     public static T? InCollectionOf<T>(this IAsyncDocumentSession session, T? entity)
         where T : class
     {
-        if (entity == null)
-        {
-            return null;
-        }
-
-        var expected = session.Advanced.DocumentStore.Conventions.GetCollectionName(typeof(T));
-        var metadata = session.Advanced.GetMetadataFor(entity);
-        return metadata.TryGetValue(Constants.Documents.Metadata.Collection, out var collection) &&
-               string.Equals(collection?.ToString(), expected, StringComparison.OrdinalIgnoreCase)
-            ? entity
-            : null;
+        return entity != null && IsInCollectionOf<T>(session, entity) ? entity : null;
     }
 
     /// <summary>Like <see cref="InCollectionOf{T}"/> for the results of a batch load, dropping the others.</summary>

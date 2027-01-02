@@ -168,7 +168,8 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// <inheritdoc />
     /// <remarks>
     /// A changed normalized name moves the name reservation in the same transaction, so renaming a role is
-    /// supported and doesn't touch its users, who hold the role's ID.
+    /// supported and doesn't touch its users, who hold the role's ID. A deleted role that came back (restored from a
+    /// revision or a backup) keeps its retired ID and returns <see cref="RoleIdRetiredCode"/>.
     /// </remarks>
     public virtual async Task<IdentityResult> UpdateAsync(TRole role, CancellationToken cancellationToken)
     {
@@ -184,6 +185,12 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
         // creating it is conditional too.
         var stampReservation = await writeSession.Advanced.ClusterTransaction
             .GetCompareExchangeValueAsync<string>(stampKey, cancellationToken);
+        if (stored != null && stampReservation?.Value == Conventions.DeletedStampValue)
+        {
+            // A deleted role that came back (restored from a revision or a backup). Its ID stays retired.
+            return IdentityResult.Failed(RoleIdRetired(roleId));
+        }
+
         if (stored == null ||
             !string.Equals(stored.ConcurrencyStamp, role.ConcurrencyStamp, StringComparison.Ordinal) ||
             (stampReservation != null &&
@@ -447,6 +454,9 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     /// </remarks>
     /// <returns>The number of values released or retired.</returns>
     /// <exception cref="InvalidOperationException">The role still exists; delete it with <c>RoleManager.DeleteAsync</c>.</exception>
+    /// <remarks>
+    /// If a role is created with the ID while this runs, its values and members are left alone.
+    /// </remarks>
     public virtual async Task<int> ReleaseReservationsOfRemovedRoleAsync(string roleId,
         CancellationToken cancellationToken = default)
     {
@@ -462,10 +472,17 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
             throw new InvalidOperationException($"Role '{roleId}' still exists; delete it with RoleManager.DeleteAsync.");
         }
 
-        var released = await ReservationCleanup.ReleaseAsync(Store, DatabaseName, roleId,
+        var (released, idTakenAgain) = await ReservationCleanup.ReleaseAsync(Store, DatabaseName, roleId,
             [Conventions.RoleNameReservationKeyPrefix], Conventions.RoleConcurrencyStampCompareExchangeKeyFor(roleId),
             barrierIndex, cancellationToken, retireStamp: true);
         _logger.LogInformation("Released {Count} values left by removed role {RoleId}", released, roleId);
+        if (idTakenAgain)
+        {
+            // A role was created with this ID meanwhile; its members are its own.
+            _logger.LogWarning("Role {RoleId} was created again while releasing; its members were left alone", roleId);
+            return released;
+        }
+
         await RemoveRoleFromUsersAsync(roleId, CancellationToken.None);
         return released;
     }
@@ -625,7 +642,9 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
     {
         var reservation = await Store.Operations.ForDatabase(DatabaseName)
             .SendAsync(new GetCompareExchangeValueOperation<string>(nameKey), token: cancellationToken);
-        return reservation != null && !string.IsNullOrEmpty(reservation.Value) && !Conventions.SameId(reservation.Value, roleId);
+        // A stale reservation (its role is gone or renamed) isn't held: the failed save may have claimed it.
+        return reservation != null && !Conventions.SameId(reservation.Value, roleId) &&
+               !await IsClaimableAsync(reservation, cancellationToken);
     }
 
     private static bool IsFree(CompareExchangeValue<string> reservation) => string.IsNullOrEmpty(reservation.Value);
@@ -673,6 +692,20 @@ public class RavenRoleStore<TRole, TUser> : IQueryableRoleStore<TRole>, IRoleCla
 
         return id;
     }
+
+    /// <summary>
+    /// The error code returned when updating a role whose ID was retired by an earlier delete: the role document came
+    /// back (restored from a revision or a backup) after it was deleted.
+    /// </summary>
+    public const string RoleIdRetiredCode = "RoleIdRetired";
+
+    private static IdentityError RoleIdRetired(string id) => new()
+    {
+        Code = RoleIdRetiredCode,
+        Description =
+            $"The role '{id}' was deleted and its ID is retired, so it can't be changed. Delete it, and create it " +
+            "again to keep it; it gets a new ID."
+    };
 
     private static IdentityError DuplicateRoleId(string id, string? detail = null) => new()
     {
