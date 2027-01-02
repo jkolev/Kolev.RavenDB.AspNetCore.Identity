@@ -128,7 +128,10 @@ public class RavenUserStore<TUser> :
     /// <see cref="DuplicateUserIdCode"/>. A reservation whose user no longer exists, or no longer has that value (for
     /// example after <c>@expires</c> or a change through a regular session), is taken over. An email address or user name
     /// ending in <c>/</c> or <c>|</c> returns InvalidEmail or InvalidUserName, because RavenDB doesn't accept
-    /// reservation keys with those endings in a cluster-wide transaction.
+    /// reservation keys with those endings in a cluster-wide transaction. A reservation held by a document of another
+    /// collection (another user type sharing the database) is never taken over. An instance whose type the store's
+    /// conventions put in another collection than <typeparamref name="TUser"/>'s (a subclass, by default) throws
+    /// <see cref="InvalidOperationException"/>, as the store couldn't find it; so does an update of one.
     /// </remarks>
     public virtual async Task<IdentityResult> CreateAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -150,6 +153,8 @@ public class RavenUserStore<TUser> :
         {
             return IdentityResult.Failed(ErrorDescriber.InvalidUserName(user.UserName ?? userName));
         }
+
+        ThrowIfNotInUserCollection(user);
 
         var presetId = string.IsNullOrWhiteSpace(user.Id) ? null : user.Id;
         if (presetId != null && !Conventions.CanUseUserId(presetId))
@@ -273,6 +278,25 @@ public class RavenUserStore<TUser> :
         return IdentityResult.Success;
     }
 
+    /// <summary>
+    /// Throws if the store's conventions put <paramref name="user"/>'s type in another collection than
+    /// <typeparamref name="TUser"/>'s, where the store, which reads and writes <typeparamref name="TUser"/>'s
+    /// collection, couldn't find it.
+    /// </summary>
+    private void ThrowIfNotInUserCollection(TUser user)
+    {
+        var conventions = _session.Advanced.DocumentStore.Conventions;
+        var collection = conventions.GetCollectionName(user.GetType());
+        var expected = conventions.GetCollectionName(typeof(TUser));
+        if (!string.Equals(collection, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"A {user.GetType().Name} is saved in the '{collection}' collection, but this store reads users from " +
+                $"'{expected}'. Register the stores for {user.GetType().Name}, or map it to '{expected}' with the " +
+                "store's FindCollectionName convention.");
+        }
+    }
+
     private static IdentityError DuplicateUserId(string id, string? detail = null) => new()
     {
         Code = DuplicateUserIdCode,
@@ -351,6 +375,8 @@ public class RavenUserStore<TUser> :
             throw new ArgumentException("The user can't have a null ID.", nameof(user));
         }
 
+        ThrowIfNotInUserCollection(user);
+
         using var writeSession = OpenClusterWideSession();
 
         var stored = writeSession.InCollectionOf(await writeSession.LoadAsync<TUser>(user.Id, cancellationToken));
@@ -383,7 +409,6 @@ public class RavenUserStore<TUser> :
         }
 
         var previousConcurrencyStamp = user.ConcurrencyStamp;
-        var previousUserName = user.UserName;
 
         var oldEmail = string.IsNullOrWhiteSpace(stored.Email) ? (NormalizedEmail?)null : new NormalizedEmail(stored.Email);
         var newEmail = string.IsNullOrWhiteSpace(user.Email) ? (NormalizedEmail?)null : new NormalizedEmail(user.Email);
@@ -402,9 +427,7 @@ public class RavenUserStore<TUser> :
         var canReserveUserName = Conventions.CanReserveUserName(user.UserName);
         if (userNameChanged && !canReserveUserName)
         {
-            var error = ErrorDescriber.InvalidUserName(user.UserName);
-            user.UserName = previousUserName;
-            return IdentityResult.Failed(error);
+            return IdentityResult.Failed(ErrorDescriber.InvalidUserName(user.UserName));
         }
 
         // Save the caller's instance instead, keeping the stored metadata (such as @expires or custom keys).
@@ -435,7 +458,6 @@ public class RavenUserStore<TUser> :
             }
             else if (emailChanged)
             {
-                user.UserName = previousUserName;
                 return IdentityResult.Failed(ErrorDescriber.DuplicateEmail(newEmail.Value.Value));
             }
             else
@@ -484,9 +506,7 @@ public class RavenUserStore<TUser> :
         {
             if (userNameChanged)
             {
-                var error = ErrorDescriber.DuplicateUserName(user.UserName);
-                user.UserName = previousUserName;
-                return IdentityResult.Failed(error);
+                return IdentityResult.Failed(ErrorDescriber.DuplicateUserName(user.UserName));
             }
 
             // Legacy duplicate (predates reservations): log it, but don't block unrelated updates.
@@ -507,14 +527,12 @@ public class RavenUserStore<TUser> :
         if (!await SyncReservationsAsync(writeSession, user.Id, LoginKeysFor(stored), LoginKeysFor(user), "login",
                 cancellationToken))
         {
-            user.UserName = previousUserName;
             return IdentityResult.Failed(ErrorDescriber.LoginAlreadyAssociated());
         }
 
         if (!await SyncReservationsAsync(writeSession, user.Id, PasskeyKeysFor(stored), PasskeyKeysFor(user),
                 "passkey", cancellationToken))
         {
-            user.UserName = previousUserName;
             return IdentityResult.Failed(DuplicatePasskey());
         }
 
@@ -546,9 +564,7 @@ public class RavenUserStore<TUser> :
         catch (Exception e)
         {
             // A conflict rejects the atomic transaction, so nothing was saved; undo the in-memory changes.
-            var attemptedUserName = user.UserName;
             user.ConcurrencyStamp = previousConcurrencyStamp;
-            user.UserName = previousUserName;
 
             _logger.LogInformation(e, "Concurrency conflict updating user {UserId}", user.Id);
 
@@ -560,7 +576,7 @@ public class RavenUserStore<TUser> :
 
             if (userNameChanged)
             {
-                candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(attemptedUserName)));
+                candidates.Add((userNameKey, ErrorDescriber.DuplicateUserName(user.UserName)));
             }
 
             candidates.AddRange(addedLoginKeys.Select(k => (k, ErrorDescriber.LoginAlreadyAssociated())));
@@ -585,7 +601,9 @@ public class RavenUserStore<TUser> :
     /// makes sure the document isn't just not visible yet, and returns ConcurrencyFailure if the user exists.
     /// Deleting a user without a stamp value (saved before they existed, or outside the store) leaves a
     /// <c>deleted</c> stamp value, so an update racing the delete fails instead of writing the user back; a new user
-    /// with the ID takes it over.
+    /// with the ID takes it over. Reservations written after the existence check, by a user created again with the ID
+    /// meanwhile, are left alone. If the save fails with an exception other than a conflict, the delete may have
+    /// committed, so the request session stops tracking the user before the exception is rethrown.
     /// </remarks>
     public virtual async Task<IdentityResult> DeleteAsync(TUser user, CancellationToken cancellationToken)
     {
@@ -651,6 +669,12 @@ public class RavenUserStore<TUser> :
             _logger.LogInformation(e, "Concurrency conflict deleting user {UserId}", user.Id);
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
+        catch
+        {
+            // A timeout or a dropped connection: the delete may have committed, so evict the request session's copy.
+            await EvictFromRequestSessionAsync(user.Id!, CancellationToken.None);
+            throw;
+        }
 
         // Otherwise the request session could write the deleted user back.
         await EvictFromRequestSessionAsync(user.Id!, cancellationToken);
@@ -700,9 +724,11 @@ public class RavenUserStore<TUser> :
         CancellationToken cancellationToken)
     {
         // The document may only look missing: a user created moments ago can have its reservations visible before
-        // its document. Check again once every earlier cluster-wide transaction is applied.
-        if (await ClusterTransactionBarrier.ExistsAfterBarrierAsync(_session.Advanced.DocumentStore, DatabaseName,
-                user.Id!, cancellationToken))
+        // its document. Check again once every earlier cluster-wide transaction is applied. Values written after the
+        // barrier belong to a user created again with this ID, and are left alone.
+        var (exists, barrierIndex) = await ClusterTransactionBarrier.CheckExistsAfterBarrierAsync(
+            _session.Advanced.DocumentStore, DatabaseName, user.Id!, cancellationToken);
+        if (exists)
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
@@ -720,12 +746,14 @@ public class RavenUserStore<TUser> :
             stampReservation = null;
         }
         else if (stampReservation != null &&
-            !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal))
+            (stampReservation.Index > barrierIndex ||
+             !string.Equals(stampReservation.Value, user.ConcurrencyStamp, StringComparison.Ordinal)))
         {
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
         }
 
-        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(user), user.Id!, cancellationToken);
+        await DeleteOwnedReservationsAsync(writeSession, ReservationKeysOf(user), user.Id!, cancellationToken,
+            barrierIndex);
 
         if (stampReservation != null)
         {
@@ -742,6 +770,11 @@ public class RavenUserStore<TUser> :
             // Something changed them meanwhile, such as a new user with the same ID.
             _logger.LogInformation(e, "Leftovers of user {UserId} changed while releasing them", user.Id);
             return IdentityResult.Failed(ErrorDescriber.ConcurrencyFailure());
+        }
+        catch
+        {
+            await EvictFromRequestSessionAsync(user.Id!, CancellationToken.None);
+            throw;
         }
 
         await EvictFromRequestSessionAsync(user.Id!, cancellationToken);
@@ -1374,10 +1407,11 @@ public class RavenUserStore<TUser> :
 
     /// <summary>
     /// Queues the deletion of each of <paramref name="keys"/> that is empty or points at <paramref name="userId"/>,
-    /// reading them in one request (a session allows 30 by default).
+    /// reading them in one request (a session allows 30 by default). Values written after raft index
+    /// <paramref name="maxIndex"/> (a barrier's) are left alone.
     /// </summary>
     private async Task DeleteOwnedReservationsAsync(IAsyncDocumentSession clusterSession, IEnumerable<string> keys,
-        string userId, CancellationToken cancellationToken)
+        string userId, CancellationToken cancellationToken, long maxIndex = long.MaxValue)
     {
         var keyArray = keys.Distinct().ToArray();
         if (keyArray.Length == 0)
@@ -1401,6 +1435,14 @@ public class RavenUserStore<TUser> :
                 _logger.LogWarning(
                     "Reservation {CompareExchangeKey} belongs to {OwnerId}, not {UserId}; leaving it in place",
                     key, reservation.Value, userId);
+                continue;
+            }
+
+            if (reservation.Index > maxIndex)
+            {
+                _logger.LogInformation(
+                    "Reservation {CompareExchangeKey} was written after the barrier, by a new user {UserId}; leaving it in place",
+                    key, userId);
                 continue;
             }
 
@@ -1454,11 +1496,17 @@ public class RavenUserStore<TUser> :
 
         var store = _session.Advanced.DocumentStore;
         await ClusterTransactionBarrier.AwaitAsync(store, DatabaseName, cancellationToken);
-        using var session = store.OpenAsyncSession(DatabaseName);
-        var owners = session.OnlyInCollectionOf(await session.LoadAsync<TUser>(
-            held.Select(r => r.Value).Distinct(StringComparer.OrdinalIgnoreCase), cancellationToken));
+        var (owners, foreign) = await SessionExtensions.LoadOwnersAsync<TUser>(store, DatabaseName,
+            held.Select(r => r.Value), cancellationToken);
         foreach (var reservation in held)
         {
+            if (foreign.Contains(reservation.Value))
+            {
+                // Another user type in the same database (reservation keys don't name the type); it isn't ours to
+                // check, so it stays held.
+                continue;
+            }
+
             var owner = owners.FirstOrDefault(o => Conventions.SameId(o.Key, reservation.Value)).Value;
             if (owner == null || !ReservationKeysOf(owner).Contains(reservation.Key))
             {

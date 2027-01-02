@@ -1,3 +1,4 @@
+using System.Runtime.Serialization;
 using Microsoft.AspNetCore.Identity;
 using Kolev.RavenDB.AspNetCore.Identity.ValueObjects;
 
@@ -130,6 +131,21 @@ public abstract class RavenIdentityUser
     /// </summary>
     /// <returns>The internal mutable list of role names.</returns>
     internal List<string> GetRolesList() => _roles;
+
+    /// <summary>
+    /// Drops null entries from a document saved with them (outside the store, say), which would otherwise break
+    /// sign-in and lookups.
+    /// </summary>
+    [OnDeserialized]
+    private void RemoveNullEntries(StreamingContext context)
+    {
+        _roles.RemoveAll(r => r == null);
+        Claims.RemoveAll(c => c == null);
+        Logins.RemoveAll(l => l == null);
+        Passkeys?.RemoveAll(p => p == null);
+        Tokens?.RemoveAll(t => t == null);
+        TwoFactorRecoveryCodes?.RemoveAll(c => c == null);
+    }
 }
 
 /// <summary>

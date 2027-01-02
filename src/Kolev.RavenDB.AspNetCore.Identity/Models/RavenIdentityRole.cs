@@ -1,3 +1,5 @@
+using System.Runtime.Serialization;
+
 namespace Kolev.RavenDB.AspNetCore.Identity.Models;
 
 /// <summary>A role stored as a RavenDB document. Extend it with your own properties.</summary>
@@ -26,4 +28,8 @@ public class RavenIdentityRole
     /// </summary>
     /// <remarks>Null for a document saved with <c>"Claims": null</c> reads as an empty list.</remarks>
     public virtual List<RavenIdentityRoleClaim> Claims { get; set => field = value ?? []; } = [];
+
+    /// <summary>Drops null claims from a document saved with them (outside the store, say).</summary>
+    [OnDeserialized]
+    private void RemoveNullEntries(StreamingContext context) => Claims.RemoveAll(c => c == null);
 }

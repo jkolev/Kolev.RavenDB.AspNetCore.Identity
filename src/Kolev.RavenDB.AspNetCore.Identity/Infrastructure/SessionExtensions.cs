@@ -1,4 +1,5 @@
 using Raven.Client;
+using Raven.Client.Documents;
 using Raven.Client.Documents.Session;
 using Sparrow.Json;
 
@@ -31,14 +32,20 @@ internal static class SessionExtensions
             session.Advanced.DocumentStore.Database;
         if (session.Advanced.IsLoaded(id))
         {
-            if (!IsRecordedAsMissing(session, id))
+            if (IsRecordedAsMissing(session, id))
             {
-                // Tracked as another type (loaded by the app, say) would throw on a typed load.
-                return TrackedEntity(session, id) is T tracked ? session.InCollectionOf(tracked) : null;
+                using var fresh = session.Advanced.DocumentStore.OpenAsyncSession(database);
+                return fresh.InCollectionOf(await fresh.LoadAsync<T>(id, cancellationToken));
             }
 
-            using var fresh = session.Advanced.DocumentStore.OpenAsyncSession(database);
-            return fresh.InCollectionOf(await fresh.LoadAsync<T>(id, cancellationToken));
+            if (TrackedEntity(session, id) is { } tracked)
+            {
+                // Tracked as another type (loaded by the app, say) would throw on a typed load.
+                return tracked is T entity ? session.InCollectionOf(entity) : null;
+            }
+
+            // Held only as an include of another load: loaded, but not tracked until it's loaded itself. Check its
+            // collection like a document the session hasn't seen.
         }
 
         // Read the raw document through a short-lived session, so a missing or foreign one is never tracked here.
@@ -52,6 +59,52 @@ internal static class SessionExtensions
         }
 
         return session.InCollectionOf(await session.LoadAsync<T>(id, cancellationToken));
+    }
+
+    /// <summary>
+    /// Loads <paramref name="ids"/> through a short-lived session: the documents in <typeparamref name="T"/>'s
+    /// collection, and the IDs whose document exists in another collection.
+    /// </summary>
+    /// <remarks>
+    /// The documents are read raw first, so one of another shape (another app type's) is never converted to
+    /// <typeparamref name="T"/>. A reservation owned by such a document belongs to another type sharing the database
+    /// (two user types, say), so callers treat it as held rather than stale.
+    /// </remarks>
+    public static async Task<(Dictionary<string, T> Owners, HashSet<string> Foreign)> LoadOwnersAsync<T>(
+        IDocumentStore store, string database, IEnumerable<string> ids, CancellationToken cancellationToken)
+        where T : class
+    {
+        var idArray = ids.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var foreign = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ownIds = new List<string>();
+        using (var probe = store.OpenAsyncSession(database))
+        {
+            var raw = await probe.LoadAsync<BlittableJsonReaderObject>(idArray, cancellationToken);
+            foreach (var (id, document) in raw)
+            {
+                if (document == null)
+                {
+                    continue;
+                }
+
+                if (IsInCollectionOf<T>(probe, document))
+                {
+                    ownIds.Add(id);
+                }
+                else
+                {
+                    foreign.Add(id);
+                }
+            }
+        }
+
+        if (ownIds.Count == 0)
+        {
+            return (new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase), foreign);
+        }
+
+        using var session = store.OpenAsyncSession(database);
+        return (session.OnlyInCollectionOf(await session.LoadAsync<T>(ownIds, cancellationToken)), foreign);
     }
 
     /// <summary>Evicts whatever entity the session tracks for <paramref name="id"/>, whatever its type.</summary>
